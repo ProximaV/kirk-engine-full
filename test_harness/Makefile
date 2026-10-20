@@ -2,7 +2,7 @@
 
 LIBDIR :=  ../libkirk
 CC = gcc
-CFLAGS = -Wall -g
+CFLAGS = -Wall -Wextra -O2 -g
 TARGET = test_harness
 LIBS = -lkirk
 OBJS = main.o

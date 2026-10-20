@@ -35,17 +35,11 @@
 #undef FULL_UNROLL
 
 
-//CMAC GLOBS
-#define AES_128 0
-unsigned char const_Rb[16] = {
+// CMAC constant Rb
+static const unsigned char const_Rb[16] = {
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x87
 };
-unsigned char const_Zero[16] = {
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-};
-//END
 
 /*
 Te0[x] = S [x].[02, 01, 01, 03];
@@ -1268,13 +1262,13 @@ rijndael_set_key(rijndael_ctx *ctx, const u8 *key, int bits)
 }
 
 void
-rijndael_decrypt(rijndael_ctx *ctx, const u8 *src, u8 *dst)
+rijndael_decrypt(const rijndael_ctx *ctx, const u8 *src, u8 *dst)
 {
 	rijndaelDecrypt(ctx->dk, ctx->Nr, src, dst);
 }
 
 void
-rijndael_encrypt(rijndael_ctx *ctx, const u8 *src, u8 *dst)
+rijndael_encrypt(const rijndael_ctx *ctx, const u8 *src, u8 *dst)
 {
 	rijndaelEncrypt(ctx->ek, ctx->Nr, src, dst);
 }
@@ -1284,17 +1278,17 @@ int AES_set_key(AES_ctx *ctx, const u8 *key, int bits)
 	return rijndael_set_key((rijndael_ctx *)ctx, key, bits);
 }
 
-void AES_decrypt(AES_ctx *ctx, const u8 *src, u8 *dst)
+void AES_decrypt(const AES_ctx *ctx, const u8 *src, u8 *dst)
 {
 	rijndaelDecrypt(ctx->dk, ctx->Nr, src, dst);
 }
 
-void AES_encrypt(AES_ctx *ctx, const u8 *src, u8 *dst)
+void AES_encrypt(const AES_ctx *ctx, const u8 *src, u8 *dst)
 {
 	rijndaelEncrypt(ctx->ek, ctx->Nr, src, dst);
 }
 
-void xor_128(unsigned char *a, unsigned char *b, unsigned char *out)
+void xor_128(const unsigned char *a, const unsigned char *b, unsigned char *out)
 {
 	int i;
 	for (i=0;i<16; i++)
@@ -1304,7 +1298,7 @@ void xor_128(unsigned char *a, unsigned char *b, unsigned char *out)
 }
 
 //No IV support!
-void AES_cbc_encrypt(AES_ctx *ctx, u8 *src, u8 *dst, int size)
+void AES_cbc_encrypt(AES_ctx *ctx, const u8 *src, u8 *dst, int size)
 {
 	u8 block_buff[16];
 	
@@ -1325,7 +1319,7 @@ void AES_cbc_encrypt(AES_ctx *ctx, u8 *src, u8 *dst, int size)
 	}
 }
 
-void AES_cbc_decrypt(AES_ctx *ctx, u8 *src, u8 *dst, int size)
+void AES_cbc_decrypt(AES_ctx *ctx, const u8 *src, u8 *dst, int size)
 {
 	u8 block_buff[16];
 	u8 block_buff_previous[16];
@@ -1359,7 +1353,7 @@ void AES_cbc_decrypt(AES_ctx *ctx, u8 *src, u8 *dst, int size)
 
 /* AES-CMAC Generation Function */
 
-void leftshift_onebit(unsigned char *input,unsigned char *output)
+static void leftshift_onebit(const unsigned char *input, unsigned char *output)
 {
 	int i;
     unsigned char overflow = 0;
@@ -1372,7 +1366,7 @@ void leftshift_onebit(unsigned char *input,unsigned char *output)
 	}
 }
 
-void generate_subkey(AES_ctx *ctx, unsigned char *K1, unsigned char *K2)
+static void generate_subkey(AES_ctx *ctx, unsigned char *K1, unsigned char *K2)
 {
 	unsigned char L[16];
 	unsigned char Z[16];
@@ -1401,7 +1395,7 @@ void generate_subkey(AES_ctx *ctx, unsigned char *K1, unsigned char *K2)
     }
 }
 
-void padding ( unsigned char *lastb, unsigned char *pad, int length )
+static void padding (const unsigned char *lastb, unsigned char *pad, int length )
 {
 	int j;
 	
@@ -1419,7 +1413,7 @@ void padding ( unsigned char *lastb, unsigned char *pad, int length )
 	}
 }
 
-void AES_CMAC (AES_ctx *ctx, unsigned char *input, int length, unsigned char *mac )
+void AES_CMAC (AES_ctx *ctx, const unsigned char *input, int length, unsigned char *mac )
 {
     unsigned char X[16],Y[16], M_last[16], padded[16];
     unsigned char K1[16], K2[16];

@@ -29,10 +29,8 @@ bigint160_t priv_key;
  * Print a bigint160_t value with a label
  */
 void bigint_print(const char* label, const bigint160_t* a) {
-    printf("%s: 0x", label);
-    printf("%016llX", a->value[2]);
-    printf("%016llX", a->value[1]);
-    printf("%016llX\n", a->value[0]);
+    printf("%s: 0x%016" PRIx64 "%016" PRIx64 "%016" PRIx64 "\n",
+           label, a->value[2], a->value[1], a->value[0]);
 }
 
 /**
@@ -227,6 +225,11 @@ void bigint_sub_320(uint64_t* r, const uint64_t* a, const uint64_t* b) {
  * This implementation is more efficient than repeated subtraction
  */
 void bigint_mod(bigint160_t* r, const bigint160_t* a, const bigint160_t* mod) {
+    if (bigint_is_zero(mod)) {
+        bigint_set_zero(r);
+        return;
+    }
+
     // First check if no reduction is needed
     if (bigint_compare(a, mod) < 0) {
         bigint_copy(r, a);
@@ -364,6 +367,10 @@ void bigint_mul(bigint160_t* r, const bigint160_t* a, const bigint160_t* b) {
  * Compute (a * b) mod m for bigint160_t values
  */
 void bigint_mod_mul(bigint160_t* r, const bigint160_t* a, const bigint160_t* b, const bigint160_t* mod) {
+    if (bigint_is_zero(mod)) {
+        bigint_set_zero(r);
+        return;
+    }
 
     uint64_t mul_result[5] = { 0 }; //320 bits
 
@@ -526,6 +533,11 @@ void bigint_mod_mul(bigint160_t* r, const bigint160_t* a, const bigint160_t* b, 
  * Computes a^(-1) mod m
  */
 void bigint_mod_inv(bigint160_t* r, const bigint160_t* a, const bigint160_t* mod) {
+    if (bigint_is_zero(mod)) {
+        bigint_set_zero(r);
+        return;
+    }
+
     // Initialize variables
     bigint160_t u, v, x1, x2;
 
@@ -907,7 +919,7 @@ int ecdsa_verify(const uint8_t* hash, const uint8_t* r, const uint8_t* s)
 /**
  * Set curve parameters
  */
-int ecdsa_set_curve(uint8_t* p, uint8_t* a, uint8_t* b, uint8_t* N, uint8_t* Gx, uint8_t* Gy) {
+int ecdsa_set_curve(const uint8_t* p, const uint8_t* a, const uint8_t* b, const uint8_t* N, const uint8_t* Gx, const uint8_t* Gy) {
     //Set curve parameters
     bigint_from_hexbuf(&prime, p, 20);
     bigint_from_hexbuf(&curve_a, a, 20);
@@ -924,16 +936,17 @@ int ecdsa_set_curve(uint8_t* p, uint8_t* a, uint8_t* b, uint8_t* N, uint8_t* Gx,
 /**
  * Set public key
  */
-void ecdsa_set_pub(uint8_t* Q) {
+void ecdsa_set_pub(const uint8_t* Q) {
     bigint_from_hexbuf(&pub_key.x, Q, 20);
     bigint_from_hexbuf(&pub_key.y, Q + 20, 20);
+    pub_key.infinity = 0;
     return;
 }
 
 /**
  * Set private key
  */
-void ecdsa_set_priv(uint8_t* ink){
+void ecdsa_set_priv(const uint8_t* ink){
     bigint_from_hexbuf(&priv_key, ink, 20);
 }
 
@@ -957,7 +970,7 @@ void ec_priv_to_pub(uint8_t* k, uint8_t* Q)
 /**
  * ECDSA public key scalar multiplication
  */
-void ec_pub_mult(uint8_t* k, uint8_t* Q)
+void ec_pub_mult(const uint8_t* k, uint8_t* Q)
 {
     bigint160_t scalar;
     ec_point_t ec_temp;
@@ -1001,8 +1014,5 @@ int point_is_on_curve(const uint8_t* p){
     bigint_mod(&s, &s, &prime);
 
     bigint_mod_mul(&t, &point.y, &point.y, &prime);  //t = y^2 
-    bigint_print("S ", &s);
-    bigint_print("T ", &t);
-    bigint_sub(&s, &s, &t); //is s - t = 0 ?
-    return bigint_is_zero(&s);
+    return bigint_is_equal(&s, &t);
 }

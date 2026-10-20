@@ -3,8 +3,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../libkirk/kirk_engine.h"
+#include "../libkirk/AES.h"
+#include "../libkirk/SHA1.h"
+#include "../libkirk/ecdsa.h"
 
 unsigned char kirk7tests[0x80][0x10] = {
 	{0x4C, 0x64, 0xBD, 0xF4, 0x98, 0x3A, 0xAE, 0xAB, 0x5E, 0x96, 0x7C, 0xE2, 0xE7, 0xBE, 0x10, 0x78},
@@ -238,8 +242,219 @@ void testkirk7() {
 	printf("0x%x keys passed the test\n", count);
 		
 }
+
+void testkirk47(void) {
+	unsigned char testdata[0x24];
+	unsigned char original[0x10] = "PSP Kirk Test 4!";
+	
+	memset(testdata, 0, sizeof(testdata));
+	testdata[0] = KIRK_MODE_ENCRYPT_CBC;
+	testdata[0xC] = 0x03; // keyseed 3
+	testdata[0x10] = 0x10; // 16 bytes
+	memcpy(testdata + 0x14, original, 0x10);
+
+	int res = sceUtilsBufferCopyWithRange(testdata, 0x24, testdata, 0x24, KIRK_CMD_ENCRYPT_IV_0);
+	if (res != 0) {
+		printf("KIRK 4 Encrypt FAIL: %d\n", res);
+		return;
+	}
+	hex_dump("Encrypted 4", testdata + 0x14, 0x10);
+
+	testdata[0] = KIRK_MODE_DECRYPT_CBC;
+	res = sceUtilsBufferCopyWithRange(testdata, 0x24, testdata, 0x24, KIRK_CMD_DECRYPT_IV_0);
+	if (res != 0) {
+		printf("KIRK 7 Decrypt FAIL: %d\n", res);
+		return;
+	}
+	hex_dump("Decrypted 7", testdata, 0x10);
+
+	if (memcmp(testdata, original, 0x10) == 0) {
+		printf("KIRK 4/7 Encrypt/Decrypt Roundtrip SUCCESS!\n");
+	} else {
+		printf("KIRK 4/7 Encrypt/Decrypt Roundtrip FAIL!\n");
+	}
+}
+
+void testkirk1_and_10(void) {
+	unsigned char buf[0x1000];
+	const char *secret = "Kirk engine refactored and fully verified!";
+	int secret_len = (int)strlen(secret) + 1;
+	
+	memset(buf, 0, sizeof(buf));
+	KIRK_CMD1_HEADER *hdr = (KIRK_CMD1_HEADER*)buf;
+	hdr->mode = KIRK_MODE_CMD1;
+	hdr->data_size = secret_len;
+	hdr->data_offset = 0;
+	memcpy(buf + 0x90, secret, secret_len);
+
+	int res = sceUtilsBufferCopyWithRange(buf, sizeof(buf), buf, 0x90 + secret_len, KIRK_CMD_1_ENCRYPT);
+	if (res != 0) {
+		printf("KIRK 1 Encrypt FAIL: %d\n", res);
+		return;
+	}
+	printf("KIRK 1 Encrypt SUCCESS\n");
+
+	res = sceUtilsBufferCopyWithRange(0, 0, buf, 0x90 + secret_len, KIRK_CMD_PRIV_SIGN_CHECK);
+	if (res == 0) {
+		printf("KIRK 10 Private Signature Check SUCCESS!\n");
+	} else {
+		printf("KIRK 10 Private Signature Check FAIL: %d\n", res);
+	}
+
+	res = sceUtilsBufferCopyWithRange(buf, sizeof(buf), buf, 0x90 + secret_len, KIRK_CMD_1_DECRYPT_VERIFY);
+	if (res != 0) {
+		printf("KIRK 1 Decrypt FAIL: %d\n", res);
+		return;
+	}
+	if (strcmp((char*)buf, secret) == 0) {
+		printf("KIRK 1 Decrypted matches: \"%s\"\n", (char*)buf);
+	} else {
+		printf("KIRK 1 Decrypted MISMATCH!\n");
+	}
+}
+
+void testkirk18(void) {
+	unsigned char cert[0xB8];
+	unsigned char key[16];
+	AES_ctx ctx;
+	
+	memset(cert, 0x5A, 0xA8);
+	generate_key_from_mesh(key, 4);
+	AES_set_key(&ctx, key, 128);
+	AES_CMAC(&ctx, cert, 0xA8, cert + 0xA8);
+
+	int res = sceUtilsBufferCopyWithRange(0, 0, cert, 0xB8, KIRK_CMD_CERT_VERIFY);
+	if (res == 0) {
+		printf("KIRK 18 Certificate Verify SUCCESS!\n");
+	} else {
+		printf("KIRK 18 Certificate Verify FAIL: %d\n", res);
+	}
+
+	cert[0] ^= 1;
+	res = sceUtilsBufferCopyWithRange(0, 0, cert, 0xB8, KIRK_CMD_CERT_VERIFY);
+	if (res != 0) {
+		printf("KIRK 18 Tampered Certificate Rejected as expected (%d)\n", res);
+	} else {
+		printf("KIRK 18 Tampered Certificate FAILED TO REJECT!\n");
+	}
+}
+
+void test_ecc_curve(void) {
+	extern ec_point_t base_point;
+	u8 point[40];
+	bigint_to_hexbuf(point, &base_point.x, 20);
+	bigint_to_hexbuf(point + 20, &base_point.y, 20);
+
+	if (point_is_on_curve(point)) {
+		printf("Base Point is on curve: PASS\n");
+	} else {
+		printf("Base Point is on curve: FAIL\n");
+	}
+
+	point[39] ^= 1;
+	if (!point_is_on_curve(point)) {
+		printf("Corrupted Point rejected: PASS\n");
+	} else {
+		printf("Corrupted Point rejected: FAIL\n");
+	}
+}
+
+void run_benchmarks(void) {
+	printf("\n================ Running Performance Benchmarks ================\n");
+	clock_t start, end;
+	double elapsed;
+
+	#define BENCH_BLOCK_SIZE (64 * 1024)
+	#define BENCH_AES_ITERS  200
+	u8 *data = (u8*)malloc(BENCH_BLOCK_SIZE);
+	if (data) {
+		AES_ctx ctx;
+		u8 key[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+		memset(data, 0x42, BENCH_BLOCK_SIZE);
+		AES_set_key(&ctx, key, 128);
+
+		start = clock();
+		for (int i = 0; i < BENCH_AES_ITERS; i++) {
+			AES_cbc_encrypt(&ctx, data, data, BENCH_BLOCK_SIZE);
+		}
+		end = clock();
+		elapsed = (double)(end - start) / CLOCKS_PER_SEC;
+		double mb = (double)(BENCH_BLOCK_SIZE * BENCH_AES_ITERS) / (1024.0 * 1024.0);
+		printf("AES-128 CBC Encrypt: %.2f MB in %.3f s -> %.2f MB/s\n", mb, elapsed, mb / elapsed);
+
+		start = clock();
+		for (int i = 0; i < BENCH_AES_ITERS; i++) {
+			AES_cbc_decrypt(&ctx, data, data, BENCH_BLOCK_SIZE);
+		}
+		end = clock();
+		elapsed = (double)(end - start) / CLOCKS_PER_SEC;
+		printf("AES-128 CBC Decrypt: %.2f MB in %.3f s -> %.2f MB/s\n", mb, elapsed, mb / elapsed);
+		free(data);
+	}
+
+	#define BENCH_SHA_ITERS 200
+	data = (u8*)malloc(BENCH_BLOCK_SIZE);
+	if (data) {
+		u8 digest[20];
+		memset(data, 0x37, BENCH_BLOCK_SIZE);
+		SHA_CTX sha;
+
+		start = clock();
+		for (int i = 0; i < BENCH_SHA_ITERS; i++) {
+			SHAInit(&sha);
+			SHAUpdate(&sha, data, BENCH_BLOCK_SIZE);
+			SHAFinal(digest, &sha);
+		}
+		end = clock();
+		elapsed = (double)(end - start) / CLOCKS_PER_SEC;
+		double mb = (double)(BENCH_BLOCK_SIZE * BENCH_SHA_ITERS) / (1024.0 * 1024.0);
+		printf("SHA-1 Hash:         %.2f MB in %.3f s -> %.2f MB/s\n", mb, elapsed, mb / elapsed);
+		free(data);
+	}
+
+	#define BENCH_EC_ITERS 20
+	u8 keypair[0x3C];
+	u8 sig_buf[0x28];
+	u8 hash[20] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+
+	start = clock();
+	for (int i = 0; i < BENCH_EC_ITERS; i++) {
+		sceUtilsBufferCopyWithRange(keypair, 0x3C, 0, 0, KIRK_CMD_ECDSA_GEN_KEYS);
+	}
+	end = clock();
+	elapsed = (double)(end - start) / CLOCKS_PER_SEC;
+	printf("ECDSA KeyGen:       %d ops in %.3f s -> %.1f ops/s\n", BENCH_EC_ITERS, elapsed, BENCH_EC_ITERS / elapsed);
+
+	KIRK_CMD16_BUFFER sign_req;
+	encrypt_kirk16_private(sign_req.enc_private, keypair);
+	memcpy(sign_req.message_hash, hash, 20);
+
+	start = clock();
+	for (int i = 0; i < BENCH_EC_ITERS; i++) {
+		sceUtilsBufferCopyWithRange(sig_buf, 0x28, (u8*)&sign_req, 0x34, KIRK_CMD_ECDSA_SIGN);
+	}
+	end = clock();
+	elapsed = (double)(end - start) / CLOCKS_PER_SEC;
+	printf("ECDSA Sign:         %d ops in %.3f s -> %.1f ops/s\n", BENCH_EC_ITERS, elapsed, BENCH_EC_ITERS / elapsed);
+
+	KIRK_CMD17_BUFFER ver_req;
+	memcpy(ver_req.public_key.x, keypair + 0x14, 0x28);
+	memcpy(ver_req.message_hash, hash, 20);
+	memcpy(ver_req.signature.r, sig_buf, 0x28);
+
+	start = clock();
+	for (int i = 0; i < BENCH_EC_ITERS; i++) {
+		sceUtilsBufferCopyWithRange(0, 0, (u8*)&ver_req, 0x64, KIRK_CMD_ECDSA_VERIFY);
+	}
+	end = clock();
+	elapsed = (double)(end - start) / CLOCKS_PER_SEC;
+	printf("ECDSA Verify:       %d ops in %.3f s -> %.1f ops/s\n", BENCH_EC_ITERS, elapsed, BENCH_EC_ITERS / elapsed);
+	printf("================================================================\n\n");
+}
 int main(int argc, char  *argv[])
 {
+	(void)argc;
+	(void)argv;
 	int res;
 	u8 rnd[0x14];
 	u8 rndbig[0x80];
@@ -300,12 +515,18 @@ int main(int argc, char  *argv[])
 	//kirk_init();
 	printf("Testing Kirk 7\n");
 	testkirk7();
+	printf("Testing Kirk 4 and 7 Roundtrip\n");
+	testkirk47();
 	printf("Testing Kirk 5 and 8\n");
 	testkirk58();
 	printf("Testing Kirk 6 and 9\n");
 	testkirk69();
 	printf("Testing Kirk 3\n");
-    testkirk3();
+	testkirk3();
+	printf("Testing Kirk 1 Encrypt/Decrypt and Kirk 10 Signature Check\n");
+	testkirk1_and_10();
+	printf("Testing Kirk 18 Certificate Verification\n");
+	testkirk18();
 	memset(rnd,0,0x14);
 	memset(rndbig,0,0x80);
 	sceUtilsBufferCopyWithRange(testsig,0x1000,testsig,0x1000,0);
@@ -391,6 +612,13 @@ int main(int argc, char  *argv[])
 		printf("Signature VALID!\n");
 	}
 	printf("%s\n",sample_kirk1_ecdsa);
+
+	printf("\nTesting ECC Point on Curve...\n");
+	test_ecc_curve();
+
+	// Run performance benchmarks
+	run_benchmarks();
+
 	return 0;
 }
 

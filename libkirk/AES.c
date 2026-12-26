@@ -1306,7 +1306,7 @@ void AES_cbc_encrypt(AES_ctx *ctx, const u8 *src, u8 *dst, int size)
 	for(i = 0; i < size; i+=16)
 	{
 		//step 1: copy block to dst
-		memcpy(dst, src, 16);
+		if (dst != src) memcpy(dst, src, 16);
 		//step 2: XOR with previous block
 		if(i) xor_128(dst, block_buff, dst);
 		//step 3: encrypt the block -> it land in block buffer
@@ -1338,7 +1338,7 @@ void AES_cbc_decrypt(AES_ctx *ctx, const u8 *src, u8 *dst, int size)
 		//step1: backup current block for next block decrypt
 		memcpy(block_buff, src, 16);
 		//step2: copy current block to destination
-		memcpy(dst, src, 16);
+		if (dst != src) memcpy(dst, src, 16);
 		//step3: decrypt current buffer in place
 		AES_decrypt(ctx, dst, dst);
 		//step4: XOR current buffer with previous buffer

@@ -853,25 +853,31 @@ void ecdsa_sign(const uint8_t* hash, uint8_t* R, uint8_t* S) {
     uint8_t priv_buf[20];
     bigint_to_hexbuf(priv_buf, &priv_key, 20);
     SHA_CTX sha1_context;
-    kirk_CMD14(random);
-    SHAInit(&sha1_context);
-    SHAUpdate(&sha1_context, (uint8_t*)hash, 20);
-    SHAUpdate(&sha1_context, priv_buf, 20);
-    SHAUpdate(&sha1_context, random, 20);
-    SHAFinal(random, &sha1_context);
-    bigint_from_hexbuf(&k, random, 20);
-    bigint_mod(&k, &k, &order_n);
 
-    // Calculate r = (k * G).x mod n
-    ec_point_mul(&point, &k, &base_point);
-    bigint_mod(&r_sig, &point.x, &order_n);
+    do {
+        kirk_CMD14(random);
+        SHAInit(&sha1_context);
+        SHAUpdate(&sha1_context, hash, 20);
+        SHAUpdate(&sha1_context, priv_buf, 20);
+        SHAUpdate(&sha1_context, random, 20);
+        SHAFinal(random, &sha1_context);
+        bigint_from_hexbuf(&k, random, 20);
+        bigint_mod(&k, &k, &order_n);
+        if (bigint_is_zero(&k)) continue;
 
-    // Calculate s = k^(-1) * (message_hash + r * private_key) mod n
-    bigint_mod_inv(&kinv, &k, &order_n);
-    bigint_mod_mul(&temp, &r_sig, &priv_key, &order_n);
-    bigint_add(&temp, &temp, &message_hash);
-    bigint_mod(&temp, &temp, &order_n);
-    bigint_mod_mul(&s_sig, &kinv, &temp, &order_n);
+        // Calculate r = (k * G).x mod n
+        ec_point_mul(&point, &k, &base_point);
+        if (point.infinity) continue;
+        bigint_mod(&r_sig, &point.x, &order_n);
+        if (bigint_is_zero(&r_sig)) continue;
+
+        // Calculate s = k^(-1) * (message_hash + r * private_key) mod n
+        bigint_mod_inv(&kinv, &k, &order_n);
+        bigint_mod_mul(&temp, &r_sig, &priv_key, &order_n);
+        bigint_add(&temp, &temp, &message_hash);
+        bigint_mod(&temp, &temp, &order_n);
+        bigint_mod_mul(&s_sig, &kinv, &temp, &order_n);
+    } while (bigint_is_zero(&r_sig) || bigint_is_zero(&s_sig));
 
     // Copy the result
     bigint_to_hexbuf(R, &r_sig, 20);

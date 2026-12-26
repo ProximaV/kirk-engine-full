@@ -10,11 +10,11 @@ Near complete implementation of the original kirk-engine
 * Corrected Service 0 to actual kbooti decryption algorithm - missing keys, see to-dos
 * Updated Key Vault to be more consistent with actual processor
 * Added support for Service 18 Cert Verify (CMAC really)
+* Added ECDSA verification support for Service 3 (`kirk_CMD3`) and Service 10 (`kirk_CMD10`)
+* Added ECDSA signing support for Service 1 and Service 3 Encryption (`kirk_CMD1ENC` and `kirk_CMD3ENC`)
 
 ## To-do
 
 * Missing Key Vault keys 0,1 and 3 (for use with Service 0 and Service 2)
-* Missing ECDSA signing support for Service 1 Encryption
-* Missing ECDSA support for Service 3
 * Missing support for Service 2
 

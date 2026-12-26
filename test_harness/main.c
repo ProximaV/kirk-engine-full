@@ -229,7 +229,7 @@ void testkirk7() {
 	for(i=0;i<0x80;i++) {
 		memset(testdata,0,0x10+0x14);
 		testdata[0] = 5;
-		testdata[0xC] = i;
+		testdata[0xC] = (unsigned char)i;
 		testdata[0x10] = 0x10;
 		sceUtilsBufferCopyWithRange(testdata,0x24,testdata,0x10,0x7);
 		if(memcmp(testdata, kirk7tests[i], 0x10) == 0 ){
@@ -245,7 +245,9 @@ void testkirk7() {
 
 void testkirk47(void) {
 	unsigned char testdata[0x24];
-	unsigned char original[0x10] = "PSP Kirk Test 4!";
+	static const unsigned char original[0x10] = {
+		'P','S','P',' ','K','i','r','k',' ','T','e','s','t',' ','4','!'
+	};
 	
 	memset(testdata, 0, sizeof(testdata));
 	testdata[0] = KIRK_MODE_ENCRYPT_CBC;
@@ -313,6 +315,229 @@ void testkirk1_and_10(void) {
 	}
 }
 
+int testkirk1_ecdsa(void) {
+	u8 in_buf[0x200];
+	u8 enc_buf[0x200];
+	u8 dec_buf[0x200];
+	const char *payload = "KIRK 1 ECDSA generated & validated payload test vector!";
+	const u8 predata_tag[16] = {'~','P','S','P','_','C','M','D','1','_','E','C','D','S','A','!'};
+	const u8 aes_key[16] = {
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+		0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01
+	};
+	int payload_len = (int)strlen(payload) + 1;
+	int data_offset = 0x20;
+	int total_in_size = 0x90 + data_offset + payload_len;
+	int res;
+
+	// 1. Out-of-place generation with generate_trash = 0 (preserves pre-data)
+	memset(in_buf, 0, sizeof(in_buf));
+	memset(enc_buf, 0, sizeof(enc_buf));
+	memset(dec_buf, 0, sizeof(dec_buf));
+
+	KIRK_CMD1_ECDSA_HEADER *ehdr = (KIRK_CMD1_ECDSA_HEADER*)in_buf;
+	memcpy(ehdr->AES_key, aes_key, 16);
+	ehdr->mode = KIRK_MODE_CMD1;
+	ehdr->ecdsa_hash = 1;
+	ehdr->data_size = (u32)payload_len;
+	ehdr->data_offset = (u32)data_offset;
+	memcpy(in_buf + 0x90, predata_tag, sizeof(predata_tag));
+	memcpy(in_buf + 0x90 + data_offset, payload, (size_t)payload_len);
+
+	res = kirk_CMD1ENC(enc_buf, in_buf, total_in_size, 0);
+	if (res != KIRK_OPERATION_SUCCESS) {
+		printf("KIRK 1 ECDSA out-of-place kirk_CMD1ENC FAIL (%d)\n", res);
+		return -1;
+	}
+	if (memcmp(enc_buf + 0x90, predata_tag, sizeof(predata_tag)) != 0) {
+		printf("KIRK 1 ECDSA pre-data preservation FAIL\n");
+		return -1;
+	}
+	hex_dump("KIRK 1 ECDSA Generated Header", enc_buf, 0x90);
+
+	// Verify standalone signature check via KIRK 10
+	res = sceUtilsBufferCopyWithRange(0, 0, enc_buf, sizeof(enc_buf), KIRK_CMD_PRIV_SIGN_CHECK);
+	if (res != KIRK_OPERATION_SUCCESS) {
+		printf("KIRK 10 Private Signature Check on KIRK 1 ECDSA FAIL (%d)\n", res);
+		return -1;
+	}
+	printf("KIRK 10 Private Signature Check on KIRK 1 ECDSA: PASS\n");
+
+	// Negative check 1: tamper header metadata
+	enc_buf[0x80] ^= 0x01;
+	res = sceUtilsBufferCopyWithRange(dec_buf, sizeof(dec_buf), enc_buf, sizeof(enc_buf), KIRK_CMD_1_DECRYPT_VERIFY);
+	enc_buf[0x80] ^= 0x01;
+	if (res != KIRK_HEADER_HASH_INVALID) {
+		printf("KIRK 1 ECDSA header tamper check FAIL (got %d, expected %d)\n", res, KIRK_HEADER_HASH_INVALID);
+		return -1;
+	}
+
+	// Negative check 2: tamper header signature R
+	((KIRK_CMD1_ECDSA_HEADER*)enc_buf)->header_sig_r[0] ^= 0x80;
+	res = sceUtilsBufferCopyWithRange(dec_buf, sizeof(dec_buf), enc_buf, sizeof(enc_buf), KIRK_CMD_1_DECRYPT_VERIFY);
+	((KIRK_CMD1_ECDSA_HEADER*)enc_buf)->header_sig_r[0] ^= 0x80;
+	if (res != KIRK_HEADER_HASH_INVALID) {
+		printf("KIRK 1 ECDSA header_sig tamper check FAIL (got %d, expected %d)\n", res, KIRK_HEADER_HASH_INVALID);
+		return -1;
+	}
+
+	// Negative check 3: tamper encrypted payload byte
+	enc_buf[0x90 + data_offset] ^= 0x01;
+	res = sceUtilsBufferCopyWithRange(dec_buf, sizeof(dec_buf), enc_buf, sizeof(enc_buf), KIRK_CMD_1_DECRYPT_VERIFY);
+	enc_buf[0x90 + data_offset] ^= 0x01;
+	if (res != KIRK_DATA_HASH_INVALID) {
+		printf("KIRK 1 ECDSA payload tamper check FAIL (got %d, expected %d)\n", res, KIRK_DATA_HASH_INVALID);
+		return -1;
+	}
+
+	// Negative check 4: tamper data signature S
+	((KIRK_CMD1_ECDSA_HEADER*)enc_buf)->data_sig_s[19] ^= 0x01;
+	res = sceUtilsBufferCopyWithRange(dec_buf, sizeof(dec_buf), enc_buf, sizeof(enc_buf), KIRK_CMD_1_DECRYPT_VERIFY);
+	((KIRK_CMD1_ECDSA_HEADER*)enc_buf)->data_sig_s[19] ^= 0x01;
+	if (res != KIRK_DATA_HASH_INVALID) {
+		printf("KIRK 1 ECDSA data_sig tamper check FAIL (got %d, expected %d)\n", res, KIRK_DATA_HASH_INVALID);
+		return -1;
+	}
+	printf("KIRK 1 ECDSA tamper rejection checks (header/sig/payload): PASS\n");
+
+	// Decrypt & verify out-of-place buffer
+	res = sceUtilsBufferCopyWithRange(dec_buf, sizeof(dec_buf), enc_buf, sizeof(enc_buf), KIRK_CMD_1_DECRYPT_VERIFY);
+	if (res != KIRK_OPERATION_SUCCESS || memcmp(dec_buf, payload, (size_t)payload_len) != 0) {
+		printf("KIRK 1 ECDSA Decrypt/Verify FAIL (res=%d)\n", res);
+		return -1;
+	}
+
+	// 2. In-place generation via sceUtilsBufferCopyWithRange (generate_trash = 1) + in-place decrypt
+	res = sceUtilsBufferCopyWithRange(in_buf, sizeof(in_buf), in_buf, total_in_size, KIRK_CMD_1_ENCRYPT);
+	if (res != KIRK_OPERATION_SUCCESS) {
+		printf("KIRK 1 ECDSA in-place encrypt FAIL (%d)\n", res);
+		return -1;
+	}
+	res = sceUtilsBufferCopyWithRange(in_buf, sizeof(in_buf), in_buf, sizeof(in_buf), KIRK_CMD_1_DECRYPT_VERIFY);
+	if (res != KIRK_OPERATION_SUCCESS || memcmp(in_buf, payload, (size_t)payload_len) != 0) {
+		printf("KIRK 1 ECDSA in-place Decrypt/Verify FAIL (res=%d)\n", res);
+		return -1;
+	}
+
+	printf("KIRK 1 ECDSA Generation & Validation Roundtrip SUCCESS: \"%s\"\n", (char*)in_buf);
+	return 0;
+}
+
+int testkirk3_ecdsa(void) {
+	u8 in_buf[0x200];
+	u8 enc_buf[0x200];
+	u8 dec_buf[0x200];
+	const char *payload = "KIRK 3 ECDSA per-console encrypted & signed test vector!";
+	const u8 predata_tag[16] = {'~','P','S','P','_','C','M','D','3','_','E','C','D','S','A','!'};
+	const u8 aes_key[16] = {
+		0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18,
+		0x29, 0x3A, 0x4B, 0x5C, 0x6D, 0x7E, 0x8F, 0x90
+	};
+	int payload_len = (int)strlen(payload) + 1;
+	int data_offset = 0x20;
+	int total_in_size = 0x90 + data_offset + payload_len;
+	int res;
+
+	// 1. Out-of-place generation with generate_trash = 0
+	memset(in_buf, 0, sizeof(in_buf));
+	memset(enc_buf, 0, sizeof(enc_buf));
+	memset(dec_buf, 0, sizeof(dec_buf));
+
+	KIRK_CMD1_ECDSA_HEADER *ehdr = (KIRK_CMD1_ECDSA_HEADER*)in_buf;
+	memcpy(ehdr->AES_key, aes_key, 16);
+	ehdr->mode = KIRK_MODE_CMD3;
+	ehdr->ecdsa_hash = 1;
+	ehdr->data_size = (u32)payload_len;
+	ehdr->data_offset = (u32)data_offset;
+	memcpy(in_buf + 0x90, predata_tag, sizeof(predata_tag));
+	memcpy(in_buf + 0x90 + data_offset, payload, (size_t)payload_len);
+
+	res = kirk_CMD3ENC(enc_buf, in_buf, total_in_size, 0);
+	if (res != KIRK_OPERATION_SUCCESS) {
+		printf("KIRK 3 ECDSA out-of-place kirk_CMD3ENC FAIL (%d)\n", res);
+		return -1;
+	}
+	if (memcmp(enc_buf + 0x90, predata_tag, sizeof(predata_tag)) != 0) {
+		printf("KIRK 3 ECDSA pre-data preservation FAIL\n");
+		return -1;
+	}
+	hex_dump("KIRK 3 ECDSA Generated Header", enc_buf, 0x90);
+
+	// Verify standalone signature check via KIRK 10
+	res = sceUtilsBufferCopyWithRange(0, 0, enc_buf, sizeof(enc_buf), KIRK_CMD_PRIV_SIGN_CHECK);
+	if (res != KIRK_OPERATION_SUCCESS) {
+		printf("KIRK 10 Private Signature Check on KIRK 3 ECDSA FAIL (%d)\n", res);
+		return -1;
+	}
+	printf("KIRK 10 Private Signature Check on KIRK 3 ECDSA: PASS\n");
+
+	// Negative check 1: wrong command (passing CMD3 block to CMD1)
+	res = sceUtilsBufferCopyWithRange(dec_buf, sizeof(dec_buf), enc_buf, sizeof(enc_buf), KIRK_CMD_1_DECRYPT_VERIFY);
+	if (res != KIRK_INVALID_MODE) {
+		printf("KIRK 3 ECDSA cross-mode check FAIL (got %d, expected %d)\n", res, KIRK_INVALID_MODE);
+		return -1;
+	}
+
+	// Negative check 2: tamper header metadata
+	enc_buf[0x80] ^= 0x01;
+	res = sceUtilsBufferCopyWithRange(dec_buf, sizeof(dec_buf), enc_buf, sizeof(enc_buf), KIRK_CMD_3_DECRYPT_VERIFY);
+	enc_buf[0x80] ^= 0x01;
+	if (res != KIRK_HEADER_HASH_INVALID) {
+		printf("KIRK 3 ECDSA header tamper check FAIL (got %d, expected %d)\n", res, KIRK_HEADER_HASH_INVALID);
+		return -1;
+	}
+
+	// Negative check 3: tamper header signature S
+	((KIRK_CMD1_ECDSA_HEADER*)enc_buf)->header_sig_s[0] ^= 0x80;
+	res = sceUtilsBufferCopyWithRange(dec_buf, sizeof(dec_buf), enc_buf, sizeof(enc_buf), KIRK_CMD_3_DECRYPT_VERIFY);
+	((KIRK_CMD1_ECDSA_HEADER*)enc_buf)->header_sig_s[0] ^= 0x80;
+	if (res != KIRK_HEADER_HASH_INVALID) {
+		printf("KIRK 3 ECDSA header_sig tamper check FAIL (got %d, expected %d)\n", res, KIRK_HEADER_HASH_INVALID);
+		return -1;
+	}
+
+	// Negative check 4: tamper encrypted payload byte
+	enc_buf[0x90 + data_offset] ^= 0x01;
+	res = sceUtilsBufferCopyWithRange(dec_buf, sizeof(dec_buf), enc_buf, sizeof(enc_buf), KIRK_CMD_3_DECRYPT_VERIFY);
+	enc_buf[0x90 + data_offset] ^= 0x01;
+	if (res != KIRK_DATA_HASH_INVALID) {
+		printf("KIRK 3 ECDSA payload tamper check FAIL (got %d, expected %d)\n", res, KIRK_DATA_HASH_INVALID);
+		return -1;
+	}
+
+	// Negative check 5: tamper data signature R
+	((KIRK_CMD1_ECDSA_HEADER*)enc_buf)->data_sig_r[19] ^= 0x01;
+	res = sceUtilsBufferCopyWithRange(dec_buf, sizeof(dec_buf), enc_buf, sizeof(enc_buf), KIRK_CMD_3_DECRYPT_VERIFY);
+	((KIRK_CMD1_ECDSA_HEADER*)enc_buf)->data_sig_r[19] ^= 0x01;
+	if (res != KIRK_DATA_HASH_INVALID) {
+		printf("KIRK 3 ECDSA data_sig tamper check FAIL (got %d, expected %d)\n", res, KIRK_DATA_HASH_INVALID);
+		return -1;
+	}
+	printf("KIRK 3 ECDSA tamper rejection checks (mode/header/sig/payload): PASS\n");
+
+	// Decrypt & verify out-of-place buffer
+	res = sceUtilsBufferCopyWithRange(dec_buf, sizeof(dec_buf), enc_buf, sizeof(enc_buf), KIRK_CMD_3_DECRYPT_VERIFY);
+	if (res != KIRK_OPERATION_SUCCESS || memcmp(dec_buf, payload, (size_t)payload_len) != 0) {
+		printf("KIRK 3 ECDSA Decrypt/Verify FAIL (res=%d)\n", res);
+		return -1;
+	}
+
+	// 2. In-place generation via sceUtilsBufferCopyWithRange (generate_trash = 1) + in-place decrypt
+	res = sceUtilsBufferCopyWithRange(in_buf, sizeof(in_buf), in_buf, total_in_size, KIRK_CMD_3_ENCRYPT);
+	if (res != KIRK_OPERATION_SUCCESS) {
+		printf("KIRK 3 ECDSA in-place encrypt FAIL (%d)\n", res);
+		return -1;
+	}
+	res = sceUtilsBufferCopyWithRange(in_buf, sizeof(in_buf), in_buf, sizeof(in_buf), KIRK_CMD_3_DECRYPT_VERIFY);
+	if (res != KIRK_OPERATION_SUCCESS || memcmp(in_buf, payload, (size_t)payload_len) != 0) {
+		printf("KIRK 3 ECDSA in-place Decrypt/Verify FAIL (res=%d)\n", res);
+		return -1;
+	}
+
+	printf("KIRK 3 ECDSA Generation & Validation Roundtrip SUCCESS: \"%s\"\n", (char*)in_buf);
+	return 0;
+}
+
 void testkirk18(void) {
 	unsigned char cert[0xB8];
 	unsigned char key[16];
@@ -342,6 +567,15 @@ void testkirk18(void) {
 void test_ecc_curve(void) {
 	extern ec_point_t base_point;
 	u8 point[40];
+	static const u8 kirk3_pub[40] = {
+		0x91, 0x5D, 0xEF, 0xBD, 0x37, 0x89, 0x71, 0xEA,
+		0x0C, 0x04, 0x1B, 0xC9, 0xEA, 0x55, 0xBF, 0x5E,
+		0x18, 0x03, 0x43, 0xF5,
+		0xE7, 0x69, 0x21, 0x2F, 0xAA, 0x85, 0xE9, 0x46,
+		0x30, 0x57, 0x27, 0xFB, 0x74, 0xE7, 0x31, 0x8E,
+		0xC2, 0xF4, 0x64, 0xDB
+	};
+
 	bigint_to_hexbuf(point, &base_point.x, 20);
 	bigint_to_hexbuf(point + 20, &base_point.y, 20);
 
@@ -349,6 +583,12 @@ void test_ecc_curve(void) {
 		printf("Base Point is on curve: PASS\n");
 	} else {
 		printf("Base Point is on curve: FAIL\n");
+	}
+
+	if (point_is_on_curve(kirk3_pub)) {
+		printf("KIRK3 Public Key Point (Px3, Py3) is on curve: PASS\n");
+	} else {
+		printf("KIRK3 Public Key Point (Px3, Py3) is on curve: FAIL\n");
 	}
 
 	point[39] ^= 1;
@@ -603,15 +843,31 @@ int main(int argc, char  *argv[])
 	} else {
 		printf("Signature VALID!\n");
 	}	
-	printf("\nTesting Kirk1 ECDSA Verification and Decryption...\n");
-	res=sceUtilsBufferCopyWithRange(sample_kirk1_ecdsa,320,(u8*)sample_kirk1_ecdsa,320,0x1);
+	printf("\nTesting Kirk1 ECDSA Generation and Validation...\n");
+	if (testkirk1_ecdsa() != 0) {
+		return -1;
+	}
+
+	printf("\nTesting Kirk3 ECDSA Generation and Validation...\n");
+	if (testkirk3_ecdsa() != 0) {
+		return -1;
+	}
+
+	printf("\nTesting Known Sample Kirk1 ECDSA Verification and Decryption...\n");
+	res = sceUtilsBufferCopyWithRange(0, 0, sample_kirk1_ecdsa, 320, KIRK_CMD_PRIV_SIGN_CHECK);
+	if (res != KIRK_OPERATION_SUCCESS) {
+		printf("Kirk10 ECDSA Private Signature Check FAIL (%d)!\n", res);
+		return -1;
+	}
+	res = sceUtilsBufferCopyWithRange(sample_kirk1_ecdsa, 320, (u8*)sample_kirk1_ecdsa, 320, 0x1);
 	printf("Signature check returned %d\n", res);
-	if(res) {
+	if (res) {
 		printf("Signature FAIL!\n");
+		return -1;
 	} else {
 		printf("Signature VALID!\n");
 	}
-	printf("%s\n",sample_kirk1_ecdsa);
+	printf("%s\n", sample_kirk1_ecdsa);
 
 	printf("\nTesting ECC Point on Curve...\n");
 	test_ecc_curve();

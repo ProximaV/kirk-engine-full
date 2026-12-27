@@ -902,6 +902,111 @@ int test_kirk_rng_and_cmd15(void) {
 		return -1;
 	}
 
+	/* 5. Test kirk_init_from_cmd15(): exact state replay from fuses + 0x0F response without calling 0x0F or TRNG */
+	if (kirk_init_from_cmd15(NULL, 0x11223344u, 0x55667788u) != KIRK_INVALID_SIZE) {
+		printf("kirk_init_from_cmd15 NULL check FAIL!\n");
+		return -1;
+	}
+	{
+		static const u32 dev_trng[8] = {
+			0x9F8E7D6Cu, 0x5B4A3928u, 0x1706F5E4u, 0xD3C2B1A0u,
+			0x0F1E2D3Cu, 0x4B5A6978u, 0x8796A5B4u, 0xC3D2E1F0u
+		};
+		static const u32 zero_trng[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+		const u32 dev_fuse90 = 0x89ABCDEFu;
+		const u32 dev_fuse94 = 0x01234567u;
+		KIRK_CMD15_BUFFER dev_0xf_in, dev_0xf_resp;
+		u8 dev_r14_a[20], rep_r14_a[20];
+		u8 dev_cmd4[0x14 + 0x20], rep_cmd4[0x14 + 0x20];
+		u8 dev_cmd6[0x34 + 0x20], rep_cmd6[0x34 + 0x20];
+		KIRK_CMD12_BUFFER dev_kp, rep_kp;
+		KIRK_CMD16_BUFFER dev_sreq, rep_sreq;
+		ECDSA_SIG dev_sig, rep_sig;
+		u8 dev_r14_b[20], rep_r14_b[20];
+
+		/* Simulate real device seeding via 0x0F with private hardware TRNG entropy */
+		kirk_set_trng_regs(dev_trng);
+		kirk_init2((const u8*)"device boot", 11, dev_fuse90, dev_fuse94);
+		memset(&dev_0xf_in, 0x42, sizeof(dev_0xf_in));
+		if (kirk_CMD15((u8*)&dev_0xf_resp, (const u8*)&dev_0xf_in) != KIRK_OPERATION_SUCCESS) {
+			kirk_set_trng_regs(saved_trng);
+			printf("Device 0x0F capture FAIL!\n");
+			return -1;
+		}
+
+		/* Capture outputs across mixed commands on the simulated device */
+		kirk_CMD14(dev_r14_a);
+
+		memset(dev_cmd4, 0, sizeof(dev_cmd4));
+		((KIRK_AES128CBC_HEADER*)dev_cmd4)->mode = KIRK_MODE_ENCRYPT_CBC;
+		((KIRK_AES128CBC_HEADER*)dev_cmd4)->keyseed = 0x12;
+		((KIRK_AES128CBC_HEADER*)dev_cmd4)->data_size = 19;
+		memcpy(dev_cmd4 + 0x14, "DEVICE_CMD4_19BYTES", 19);
+		kirk_CMD4(dev_cmd4, dev_cmd4);
+
+		memset(dev_cmd6, 0, sizeof(dev_cmd6));
+		((KIRK_AES128CBC_USER_HEADER*)dev_cmd6)->mode = KIRK_MODE_ENCRYPT_CBC;
+		((KIRK_AES128CBC_USER_HEADER*)dev_cmd6)->keyseed = 0x200;
+		((KIRK_AES128CBC_USER_HEADER*)dev_cmd6)->data_size = 17;
+		memset(((KIRK_AES128CBC_USER_HEADER*)dev_cmd6)->userkey, 0x77, 16);
+		memcpy(dev_cmd6 + 0x24, "DEVICE_CMD6_17B!!", 17);
+		kirk_CMD6(dev_cmd6, dev_cmd6);
+
+		kirk_CMD12((u8*)&dev_kp);
+		encrypt_kirk16_private(dev_sreq.enc_private, dev_kp.private_key);
+		memset(dev_sreq.message_hash, 0xA5, 20);
+		kirk_CMD16((u8*)&dev_sig, (const u8*)&dev_sreq);
+		kirk_CMD14(dev_r14_b);
+
+		/* Wipe state with unrelated fuses and zeroed TRNG, then restore strictly via kirk_init_from_cmd15 */
+		kirk_set_trng_regs(zero_trng);
+		kirk_init();
+		res = kirk_init_from_cmd15((const u8*)&dev_0xf_resp, dev_fuse90, dev_fuse94);
+		if (res != KIRK_OPERATION_SUCCESS) {
+			kirk_set_trng_regs(saved_trng);
+			printf("kirk_init_from_cmd15 FAIL (%d)\n", res);
+			return -1;
+		}
+
+		/* Replay identical command stream without calling 0x0F or using TRNG */
+		kirk_CMD14(rep_r14_a);
+
+		memset(rep_cmd4, 0, sizeof(rep_cmd4));
+		((KIRK_AES128CBC_HEADER*)rep_cmd4)->mode = KIRK_MODE_ENCRYPT_CBC;
+		((KIRK_AES128CBC_HEADER*)rep_cmd4)->keyseed = 0x12;
+		((KIRK_AES128CBC_HEADER*)rep_cmd4)->data_size = 19;
+		memcpy(rep_cmd4 + 0x14, "DEVICE_CMD4_19BYTES", 19);
+		kirk_CMD4(rep_cmd4, rep_cmd4);
+
+		memset(rep_cmd6, 0, sizeof(rep_cmd6));
+		((KIRK_AES128CBC_USER_HEADER*)rep_cmd6)->mode = KIRK_MODE_ENCRYPT_CBC;
+		((KIRK_AES128CBC_USER_HEADER*)rep_cmd6)->keyseed = 0x200;
+		((KIRK_AES128CBC_USER_HEADER*)rep_cmd6)->data_size = 17;
+		memset(((KIRK_AES128CBC_USER_HEADER*)rep_cmd6)->userkey, 0x77, 16);
+		memcpy(rep_cmd6 + 0x24, "DEVICE_CMD6_17B!!", 17);
+		kirk_CMD6(rep_cmd6, rep_cmd6);
+
+		kirk_CMD12((u8*)&rep_kp);
+		encrypt_kirk16_private(rep_sreq.enc_private, rep_kp.private_key);
+		memset(rep_sreq.message_hash, 0xA5, 20);
+		kirk_CMD16((u8*)&rep_sig, (const u8*)&rep_sreq);
+		kirk_CMD14(rep_r14_b);
+
+		kirk_set_trng_regs(saved_trng);
+		kirk_init2((const u8*)"This is my test seed", 20, 0x12345678, 0xabcd);
+
+		if (memcmp(dev_r14_a, rep_r14_a, 20) != 0 ||
+		    memcmp(dev_cmd4, rep_cmd4, sizeof(dev_cmd4)) != 0 ||
+		    memcmp(dev_cmd6, rep_cmd6, sizeof(dev_cmd6)) != 0 ||
+		    memcmp(&dev_kp, &rep_kp, sizeof(dev_kp)) != 0 ||
+		    memcmp(&dev_sig, &rep_sig, sizeof(dev_sig)) != 0 ||
+		    memcmp(dev_r14_b, rep_r14_b, 20) != 0) {
+			printf("kirk_init_from_cmd15 exact device state replay MISMATCH!\n");
+			return -1;
+		}
+		printf("kirk_init_from_cmd15 Exact Device State Replay (no 0x0F / no TRNG): PASS\n");
+	}
+
 	printf("KIRK 15 & State-Synchronized PRNG Prediction (CMD14/4/5/6/12/16): PASS\n");
 	return 0;
 }

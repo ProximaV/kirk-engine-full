@@ -1382,6 +1382,36 @@ int kirk_init2(const u8 *rnd_seed, u32 seed_size, u32 fuseid_90, u32 fuseid_94)
     return kirk_CMD15((u8*)&cmd15_out, (const u8*)&cmd15_in);
 }
 
+int kirk_init_from_cmd15(const u8 *cmd15_out, u32 fuseid_90, u32 fuseid_94)
+{
+    if (!cmd15_out) return KIRK_INVALID_SIZE;
+
+    u8 resp_copy[sizeof(KIRK_CMD15_BUFFER)];
+    u8 pck6[16];
+    u8 keyseed_init[16];
+    AES_ctx aes_pck6;
+
+    memcpy(resp_copy, cmd15_out, sizeof(resp_copy));
+
+    g_fuse90 = fuseid_90;
+    g_fuse94 = fuseid_94;
+    init_mesh();
+    AES_set_key(&aes_kirk1, keyvault[2], 128);
+
+    /* Reconstruct post-0x0F internal SRAM keyseed_0 = AES_ECB(PCK_6, 0^64 || C_0) and XKEY_0 */
+    generate_key_from_mesh(pck6, 6);
+    memset(keyseed_init, 0, 8);
+    memcpy(keyseed_init + 8, resp_copy, 8);
+    AES_set_key(&aes_pck6, pck6, 128);
+    AES_encrypt(&aes_pck6, keyseed_init, g_rng.keyseed);
+
+    memcpy(g_rng.xkey, resp_copy + 8, 20);
+    g_rng.seeded = 1;
+    is_kirk_initialized = 1;
+
+    return KIRK_OPERATION_SUCCESS;
+}
+
 const u8* kirk_4_7_get_key(int key_type)
 {
     if (key_type < 0 || key_type >= 0x80) return NULL;

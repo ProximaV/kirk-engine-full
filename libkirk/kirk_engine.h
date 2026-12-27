@@ -231,6 +231,12 @@ int kirk_CMD3ENC(u8* outbuff, const u8* inbuff, int size, int generate_trash);
 int kirk_init(void); 
 int kirk_init2(const u8 *rnd_seed, u32 seed_size, u32 fuseid_90, u32 fuseid_94);
 
+/* Initialize KIRK directly from real device fuse IDs (0xBC100090, 0xBC100094)
+ * and a captured 28-byte (0x1C) Command 0x0F response (C_0[8] || XKEY_0[20]),
+ * reconstructing the exact internal mesh and PRNG state without calling 0x0F or using TRNG.
+ */
+int kirk_init_from_cmd15(const u8 *cmd15_out, u32 fuseid_90, u32 fuseid_94);
+
 // Helper functions
 const u8* kirk_4_7_get_key(int key_type);
 void hex_dump(const char* str, const u8* buf, int size);

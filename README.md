@@ -13,6 +13,7 @@ Near complete implementation of the original kirk-engine
 * Added ECDSA verification support for Service 3 (`kirk_CMD3`) and Service 10 (`kirk_CMD10`)
 * Added ECDSA signing support for Service 1 and Service 3 Encryption (`kirk_CMD1ENC` and `kirk_CMD3ENC`)
 * Added mask-ROM-accurate FIPS 186-2 PRNG engine and Service 15 (`kirk_CMD15` / `0x0F`) with simulated hardware TRNG registers, and synchronized PRNG usage across Services 4, 5, 6, 12, 14, and 16 (`kirk_CMD4`, `kirk_CMD5`, `kirk_CMD6`, `kirk_CMD12`, `kirk_CMD14`, `kirk_CMD16`)
+* Added `kirk_init_from_cmd15` to initialize KIRK's exact internal mesh and PRNG state directly from real device fuse IDs (`0xBC100090`, `0xBC100094`) and a captured 28-byte `0x0F` response without calling `0x0F` or touching the TRNG
 
 ## To-do
 

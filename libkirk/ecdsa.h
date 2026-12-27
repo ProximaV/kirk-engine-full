@@ -44,6 +44,7 @@ void ec_point_double(ec_point_t* r, const ec_point_t* point);
 void ec_point_mul(ec_point_t* r, const bigint160_t* k, const ec_point_t* point);
 
 /* Function prototypes for ecdsa operations */
+int  ecdsa_sign_with_nonce(const uint8_t* hash, const uint8_t* k_20b, uint8_t* R, uint8_t* S);
 void ecdsa_sign(const uint8_t* hash, uint8_t* R, uint8_t* S);
 int  ecdsa_verify(const uint8_t* hash, const uint8_t* r, const uint8_t* s);
 int  ecdsa_set_curve(const uint8_t* p, const uint8_t* a, const uint8_t* b, const uint8_t* N, const uint8_t* Gx, const uint8_t* Gy);

@@ -836,52 +836,57 @@ void ec_point_mul(ec_point_t* r, const bigint160_t* k, const ec_point_t* point) 
 }
 
 /**
- * ECDSA signature generation
+ * ECDSA signature generation with an explicit 20-byte big-endian nonce k
+ * Matches KIRK hardware ECC_CMD = 0 (returns 1 if valid r,s != 0, 0 if retry required)
  */
-void ecdsa_sign(const uint8_t* hash, uint8_t* R, uint8_t* S) {
-    bigint160_t message_hash, r_sig, s_sig;
-    bigint_from_hexbuf(&message_hash, hash, 20);
-    bigint_set_zero(&r_sig);
-    bigint_set_zero(&s_sig);
-
-    bigint160_t k, kinv, temp;
+int ecdsa_sign_with_nonce(const uint8_t* hash, const uint8_t* k_20b, uint8_t* R, uint8_t* S) {
+    bigint160_t message_hash, r_sig, s_sig, k, kinv, temp;
     ec_point_t point;
 
-    // Generate a random k value
-    // Guaranteed to be random ;)
-    uint8_t random[20];
-    uint8_t priv_buf[20];
-    bigint_to_hexbuf(priv_buf, &priv_key, 20);
-    SHA_CTX sha1_context;
+    bigint_from_hexbuf(&message_hash, hash, 20);
+    bigint_mod(&message_hash, &message_hash, &order_n);
 
-    do {
-        kirk_CMD14(random);
-        SHAInit(&sha1_context);
-        SHAUpdate(&sha1_context, hash, 20);
-        SHAUpdate(&sha1_context, priv_buf, 20);
-        SHAUpdate(&sha1_context, random, 20);
-        SHAFinal(random, &sha1_context);
-        bigint_from_hexbuf(&k, random, 20);
-        bigint_mod(&k, &k, &order_n);
-        if (bigint_is_zero(&k)) continue;
+    bigint_from_hexbuf(&k, k_20b, 20);
+    bigint_mod(&k, &k, &order_n);
+    if (bigint_is_zero(&k)) return 0;
 
-        // Calculate r = (k * G).x mod n
-        ec_point_mul(&point, &k, &base_point);
-        if (point.infinity) continue;
-        bigint_mod(&r_sig, &point.x, &order_n);
-        if (bigint_is_zero(&r_sig)) continue;
+    /* Calculate r = (k * G).x mod n */
+    ec_point_mul(&point, &k, &base_point);
+    if (point.infinity) return 0;
+    bigint_mod(&r_sig, &point.x, &order_n);
+    if (bigint_is_zero(&r_sig)) return 0;
 
-        // Calculate s = k^(-1) * (message_hash + r * private_key) mod n
-        bigint_mod_inv(&kinv, &k, &order_n);
-        bigint_mod_mul(&temp, &r_sig, &priv_key, &order_n);
-        bigint_add(&temp, &temp, &message_hash);
-        bigint_mod(&temp, &temp, &order_n);
-        bigint_mod_mul(&s_sig, &kinv, &temp, &order_n);
-    } while (bigint_is_zero(&r_sig) || bigint_is_zero(&s_sig));
+    /* Calculate s = k^(-1) * (message_hash + r * private_key) mod n */
+    bigint_mod_inv(&kinv, &k, &order_n);
+    bigint_mod_mul(&temp, &r_sig, &priv_key, &order_n);
+    bigint_add(&temp, &temp, &message_hash);
+    bigint_mod(&temp, &temp, &order_n);
+    bigint_mod_mul(&s_sig, &kinv, &temp, &order_n);
+    if (bigint_is_zero(&s_sig)) return 0;
 
-    // Copy the result
     bigint_to_hexbuf(R, &r_sig, 20);
     bigint_to_hexbuf(S, &s_sig, 20);
+    return 1;
+}
+
+/**
+ * ECDSA signature generation matching mask-ROM random_pubkey_gen (0x1060):
+ * Draws nonce k directly from gen_random_bytes using KIRK1_NP (Curve 1) or KIRK11_NP (Curve 2).
+ */
+void ecdsa_sign(const uint8_t* hash, uint8_t* R, uint8_t* S) {
+    /* Select use_user_curve = 0 for KIRK Curve 1 (ec_N1), 1 for User Curve 0x11 (ec_N2) */
+    int use_user_curve = (order_n.value[2] == 0xFFFFFFFFULL &&
+                          order_n.value[1] == 0xFFFFFFFF0001B5C6ULL &&
+                          order_n.value[0] == 0x17F290EAE1DBAD8FULL) ? 0 : 1;
+    uint8_t k_buf[20];
+
+    do {
+        if (kirk_prng_gen_random_bytes(use_user_curve, k_buf) != KIRK_OPERATION_SUCCESS) {
+            memset(R, 0, 20);
+            memset(S, 0, 20);
+            return;
+        }
+    } while (!ecdsa_sign_with_nonce(hash, k_buf, R, S));
 }
 
 /**

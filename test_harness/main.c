@@ -599,6 +599,313 @@ void test_ecc_curve(void) {
 	}
 }
 
+typedef struct {
+	u8 pck6[16];
+	u8 keyseed[16];
+	u8 xkey[20];
+} rng_predictor_t;
+
+static void test_add160_be(const u8 a[20], const u8 b[20], u32 carry, u8 out[20]) {
+	for (int i = 19; i >= 0; i--) {
+		u32 sum = (u32)a[i] + (u32)b[i] + carry;
+		out[i] = (u8)sum;
+		carry = sum >> 8;
+	}
+}
+
+static void predictor_init_from_cmd15(rng_predictor_t *pred, const u8 pck6[16], const u8 cmd15_out[28]) {
+	u8 keyseed_init[16];
+	AES_ctx aes;
+
+	memcpy(pred->pck6, pck6, 16);
+	memset(keyseed_init, 0, 8);
+	memcpy(keyseed_init + 8, cmd15_out, 8);
+	AES_set_key(&aes, pred->pck6, 128);
+	AES_encrypt(&aes, keyseed_init, pred->keyseed);
+	memcpy(pred->xkey, cmd15_out + 8, 20);
+}
+
+static void predictor_step(rng_predictor_t *pred, u8 prng_out[20]) {
+	u8 xseed[20];
+	u8 xval[20];
+	AES_ctx aes;
+
+	AES_set_key(&aes, pred->pck6, 128);
+	AES_encrypt(&aes, pred->keyseed, pred->keyseed);
+	memset(xseed, 0, 4);
+	memcpy(xseed + 4, pred->keyseed, 16);
+
+	test_add160_be(pred->xkey, xseed, 0, xval);
+	kirk_fips186_2_g_sha1(xval, prng_out);
+	test_add160_be(pred->xkey, prng_out, 1, pred->xkey);
+}
+
+static void predictor_gen_random(rng_predictor_t *pred, int use_user_curve, u8 out_20b[20]) {
+	static const u32 kirk1_np[5]  = {0xFFFFFFFFu, 0xFFFFFFFFu, 0x0001B5C6u, 0x17F290EAu, 0xE1DBAD8Fu};
+	static const u32 kirk11_np[5] = {0xFFFFFFFFu, 0xFFFFF7FEu, 0xFFFFB5AEu, 0x3C523E23u, 0x944F2127u};
+	const u32 *mod = use_user_curve ? kirk11_np : kirk1_np;
+	u8 draw320[40];
+
+	do {
+		predictor_step(pred, draw320 + 0);
+		predictor_step(pred, draw320 + 20);
+		kirk_mod320_160_be(draw320, mod, out_20b);
+	} while (out_20b[0] == 0 && out_20b[1] == 0 && out_20b[2] == 0 && out_20b[3] == 0);
+}
+
+int test_kirk_rng_and_cmd15(void) {
+	/* 1. Mask-ROM FIPS 186-2 PRNG KAT (sub_24EC @ 0x24EC) */
+	static const u8 kat_xkey[20] = {
+		0xF0, 0x67, 0xCF, 0x18, 0x1F, 0x10, 0x16, 0x85,
+		0x11, 0xD8, 0x48, 0x3C, 0xF3, 0xE5, 0x53, 0x8F,
+		0x41, 0x51, 0x17, 0xCB
+	};
+	static const u8 kat_xseed[20] = {
+		0x12, 0x15, 0x35, 0x24, 0xC0, 0x89, 0x5E, 0x81,
+		0x84, 0x84, 0xD6, 0x09, 0xB1, 0xF0, 0x56, 0x63,
+		0x06, 0xB9, 0x7B, 0x0D
+	};
+	static const u8 kat_exp_result[20] = {
+		0x1D, 0xF5, 0x0B, 0x98, 0x7D, 0x6C, 0x23, 0x69,
+		0x17, 0x94, 0xAF, 0x3B, 0xAB, 0x98, 0xA1, 0x28,
+		0x4C, 0xD5, 0x3D, 0x2D
+	};
+	static const u8 kat_exp_xkey[20] = {
+		0x0E, 0x5C, 0xDA, 0xB0, 0x9C, 0x7C, 0x39, 0xEE,
+		0x29, 0x6C, 0xF7, 0x78, 0x9F, 0x7D, 0xF4, 0xB7,
+		0x8E, 0x26, 0x54, 0xF9
+	};
+	u8 kat_xval[20], kat_res[20], kat_new_xkey[20];
+	test_add160_be(kat_xkey, kat_xseed, 0, kat_xval);
+	kirk_fips186_2_g_sha1(kat_xval, kat_res);
+	test_add160_be(kat_xkey, kat_res, 1, kat_new_xkey);
+	if (memcmp(kat_res, kat_exp_result, 20) != 0 || memcmp(kat_new_xkey, kat_exp_xkey, 20) != 0) {
+		printf("Mask-ROM FIPS 186-2 PRNG KAT (sub_24EC) FAIL!\n");
+		return -1;
+	}
+	printf("Mask-ROM FIPS 186-2 PRNG KAT (sub_24EC): PASS\n");
+
+	/* 2. Mask-ROM 320-bit MATH Modular Reduction KATs (sub_25EC @ 0x25EC) */
+	static const u8 math_kat1_div[40] = {
+		0x2C, 0x6C, 0x32, 0x46, 0xFC, 0xED, 0xB0, 0x54, 0x6F, 0x96, 0x9B, 0x86, 0x19, 0xD0, 0x3B, 0xF8,
+		0xE1, 0x6B, 0x88, 0xCA, 0x7B, 0x31, 0xAC, 0xF2, 0xC8, 0x00, 0xAF, 0xA8, 0xC1, 0x94, 0x5F, 0xA1,
+		0x27, 0x19, 0xC7, 0xF1, 0xC7, 0xC9, 0x9B, 0xB7
+	};
+	static const u32 math_kat1_mod[5] = {
+		0xE5D8C140u, 0xE15A3BE2u, 0x38D81BD7u, 0x7229B1B8u, 0x008A143Du
+	};
+	static const u8 math_kat1_exp[20] = {
+		0x5B, 0xA7, 0xB7, 0x3F, 0x60, 0xC6, 0xFA, 0x94,
+		0x87, 0xA6, 0x18, 0x58, 0x63, 0x50, 0xA9, 0x02,
+		0x5C, 0x17, 0x13, 0xAE
+	};
+	static const u8 math_kat2_div[40] = {
+		0xFE, 0xA5, 0x4C, 0x79, 0x8E, 0xAC, 0x6E, 0x6A, 0x78, 0xF1, 0x42, 0x31, 0x68, 0x7F, 0xAE, 0xA7,
+		0x86, 0x5F, 0xAC, 0x87, 0x6E, 0x8A, 0x7F, 0x6A, 0x76, 0xE5, 0xAF, 0xA9, 0xC8, 0x7F, 0xE8, 0x7A,
+		0x56, 0xB9, 0xA8, 0x7E, 0x18, 0x75, 0x6F, 0xFE
+	};
+	static const u32 math_kat2_mod[5] = {0u, 0u, 0u, 0u, 3u};
+	static const u8 math_kat2_exp[20] = {
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
+	};
+	u8 math_out[20];
+	kirk_mod320_160_be(math_kat1_div, math_kat1_mod, math_out);
+	if (memcmp(math_out, math_kat1_exp, 20) != 0) {
+		printf("Mask-ROM MATH KAT 1 (sub_25EC) FAIL!\n");
+		return -1;
+	}
+	kirk_mod320_160_be(math_kat2_div, math_kat2_mod, math_out);
+	if (memcmp(math_out, math_kat2_exp, 20) != 0) {
+		printf("Mask-ROM MATH KAT 2 (sub_25EC) FAIL!\n");
+		return -1;
+	}
+	printf("Mask-ROM 320-bit MATH KATs (sub_25EC): PASS\n");
+
+	/* 3. Test kirk_CMD15 (0x0F) 64-bit big-endian counter carry + TRNG entropy export */
+	u32 saved_trng[8];
+	static const u32 custom_trng[8] = {
+		0xCAFEBABEu, 0x01234567u, 0x89ABCDEFu, 0xFEDCBA98u,
+		0x76543210u, 0xDEADC0DEu, 0x13579BDFu, 0x2468ACE0u
+	};
+	static const u8 exp_c0[8] = {0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00};
+	KIRK_CMD15_BUFFER cmd15_in, cmd15_out;
+	u8 pck6[16];
+	rng_predictor_t pred;
+
+	kirk_get_trng_regs(saved_trng);
+	kirk_set_trng_regs(custom_trng);
+
+	/* Counter = 0x00000001_FFFFFFFF -> must increment to 0x00000002_00000000 */
+	cmd15_in.counter[0] = 0x00; cmd15_in.counter[1] = 0x00;
+	cmd15_in.counter[2] = 0x00; cmd15_in.counter[3] = 0x01;
+	cmd15_in.counter[4] = 0xFF; cmd15_in.counter[5] = 0xFF;
+	cmd15_in.counter[6] = 0xFF; cmd15_in.counter[7] = 0xFF;
+	for (int i = 0; i < 20; i++) cmd15_in.seed[i] = (u8)(0x30 + i);
+
+	int res = sceUtilsBufferCopyWithRange((u8*)&cmd15_out, sizeof(cmd15_out),
+	                                      (const u8*)&cmd15_in, sizeof(cmd15_in), KIRK_CMD_15);
+	kirk_set_trng_regs(saved_trng);
+	if (res != KIRK_OPERATION_SUCCESS || memcmp(cmd15_out.counter, exp_c0, 8) != 0) {
+		printf("KIRK_CMD_15 counter increment / execution FAIL (res=%d)\n", res);
+		return -1;
+	}
+	hex_dump("KIRK 15 Output (C_0 || XKEY_0)", (const u8*)&cmd15_out, sizeof(cmd15_out));
+
+	/* 4. State-synchronized prediction across CMD14, CMD4 (unaligned), CMD5, CMD6 (in-place unaligned), CMD12, CMD16 */
+	generate_key_from_mesh(pck6, 6);
+	predictor_init_from_cmd15(&pred, pck6, (const u8*)&cmd15_out);
+
+	/* 4a. Predict CMD14 (0x0E) */
+	u8 actual_rnd[20], pred_rnd[20];
+	res = sceUtilsBufferCopyWithRange(actual_rnd, sizeof(actual_rnd), 0, 0, KIRK_CMD_PRNG);
+	predictor_gen_random(&pred, 1, pred_rnd);
+	if (res != KIRK_OPERATION_SUCCESS || memcmp(actual_rnd, pred_rnd, 20) != 0) {
+		printf("State-sync CMD14 prediction #1 FAIL!\n");
+		return -1;
+	}
+
+	/* 4b. CMD4 (0x04) with unaligned 21-byte payload (verifies 1 PRNG step + sub_438 tail padding) */
+	u8 cmd4_buf[0x14 + 0x20];
+	u8 cmd4_dec[21];
+	u8 pred_step_out[20];
+	static const char msg21_str[] = "KIRK4_UNALIGNED_21B!!";
+	const u8 *msg21 = (const u8*)msg21_str;
+	memset(cmd4_buf, 0, sizeof(cmd4_buf));
+	KIRK_AES128CBC_HEADER *h4 = (KIRK_AES128CBC_HEADER*)cmd4_buf;
+	h4->mode = KIRK_MODE_ENCRYPT_CBC;
+	h4->keyseed = 0x05;
+	h4->data_size = 21;
+	memcpy(cmd4_buf + 0x14, msg21, 21);
+
+	res = sceUtilsBufferCopyWithRange(cmd4_buf, sizeof(cmd4_buf), cmd4_buf, 0x14 + 21, KIRK_CMD_ENCRYPT_IV_0);
+	predictor_step(&pred, pred_step_out);
+	if (res != KIRK_OPERATION_SUCCESS) {
+		printf("CMD4 unaligned encrypt FAIL (%d)\n", res);
+		return -1;
+	}
+	/* Verify exact sub_438 tail padding on block 1 (rem = 5 -> word_base = 4: bytes 5..7 = prng[1..3], 8..15 = prng[4..11]) */
+	{
+		AES_ctx k4_ctx;
+		u8 exp_b0[16], exp_b1_in[16], exp_b1[16];
+		AES_set_key(&k4_ctx, kirk_4_7_get_key(0x05), 128);
+		AES_encrypt(&k4_ctx, msg21, exp_b0);
+		memcpy(exp_b1_in, msg21 + 16, 5);
+		for (int j = 5; j < 16; j++) exp_b1_in[j] = pred_step_out[j - 4];
+		for (int j = 0; j < 16; j++) exp_b1_in[j] ^= exp_b0[j];
+		AES_encrypt(&k4_ctx, exp_b1_in, exp_b1);
+		if (memcmp(cmd4_buf + 0x14, exp_b0, 16) != 0 || memcmp(cmd4_buf + 0x24, exp_b1, 16) != 0) {
+			printf("CMD4 sub_438 PRNG partial-block padding mismatch!\n");
+			return -1;
+		}
+	}
+	res = sceUtilsBufferCopyWithRange(cmd4_dec, sizeof(cmd4_dec), cmd4_buf, sizeof(cmd4_buf), KIRK_CMD_DECRYPT_IV_0);
+	if (res != KIRK_OPERATION_SUCCESS || memcmp(cmd4_dec, msg21, 21) != 0) {
+		printf("CMD4/CMD7 unaligned 21-byte roundtrip FAIL!\n");
+		return -1;
+	}
+
+	/* 4c. CMD5 (0x05) -> 1 PRNG step */
+	u8 cmd5_buf[0x24];
+	memset(cmd5_buf, 0xAB, sizeof(cmd5_buf));
+	KIRK_AES128CBC_HEADER *h5 = (KIRK_AES128CBC_HEADER*)cmd5_buf;
+	h5->mode = KIRK_MODE_ENCRYPT_CBC;
+	h5->unk_4 = 0;
+	h5->unk_8 = 0;
+	h5->keyseed = 0x100;
+	h5->data_size = 16;
+	res = sceUtilsBufferCopyWithRange(cmd5_buf, sizeof(cmd5_buf), cmd5_buf, sizeof(cmd5_buf), KIRK_CMD_ENCRYPT_IV_FUSE);
+	predictor_step(&pred, pred_step_out);
+	if (res != KIRK_OPERATION_SUCCESS) {
+		printf("CMD5 FAIL (%d)\n", res);
+		return -1;
+	}
+
+	/* 4d. CMD6 (0x06) in-place on 35-byte (>16, unaligned) payload -> 2 PRNG steps, Step 1 uses PRNG_RESULT[4..19] */
+	u8 cmd6_buf[0x34 + 0x30];
+	u8 cmd6_dec[35];
+	u8 pred_p1[20], pred_p2[20], pck2[16], exp_enc_seed[16];
+	static const char msg35_str[] = "KIRK6_INPLACE_MULTI_BLOCK_35_BYTES!";
+	const u8 *msg35 = (const u8*)msg35_str;
+	memset(cmd6_buf, 0, sizeof(cmd6_buf));
+	KIRK_AES128CBC_USER_HEADER *h6 = (KIRK_AES128CBC_USER_HEADER*)cmd6_buf;
+	h6->mode = KIRK_MODE_ENCRYPT_CBC;
+	h6->keyseed = 0x200;
+	h6->data_size = 35;
+	for (int i = 0; i < 16; i++) h6->userkey[i] = (u8)(0x80 + i);
+	memcpy(cmd6_buf + 0x24, msg35, 35);
+
+	res = sceUtilsBufferCopyWithRange(cmd6_buf, sizeof(cmd6_buf), cmd6_buf, 0x24 + 35, KIRK_CMD_ENCRYPT_IV_USER);
+	predictor_step(&pred, pred_p1);
+	predictor_step(&pred, pred_p2);
+	generate_key_from_mesh(pck2, 2);
+	{
+		AES_ctx pck2_ctx;
+		AES_set_key(&pck2_ctx, pck2, 128);
+		AES_encrypt(&pck2_ctx, pred_p1 + 4, exp_enc_seed);
+	}
+	if (res != KIRK_OPERATION_SUCCESS || memcmp(cmd6_buf + 0x24, exp_enc_seed, 16) != 0) {
+		printf("CMD6 PRNG_RESULT[4..19] seed block mismatch (res=%d)!\n", res);
+		return -1;
+	}
+	res = sceUtilsBufferCopyWithRange(cmd6_dec, sizeof(cmd6_dec), cmd6_buf, sizeof(cmd6_buf), KIRK_CMD_DECRYPT_IV_USER);
+	if (res != KIRK_OPERATION_SUCCESS || memcmp(cmd6_dec, msg35, 35) != 0) {
+		printf("CMD6/CMD9 in-place 35-byte roundtrip FAIL (res=%d)!\n", res);
+		return -1;
+	}
+
+	/* 4e. CMD12 (0x0C) ECDSA Keygen -> 2 PRNG steps (mod KIRK11_NP) */
+	KIRK_CMD12_BUFFER kp12;
+	u8 pred_priv[20];
+	res = sceUtilsBufferCopyWithRange((u8*)&kp12, sizeof(kp12), 0, 0, KIRK_CMD_ECDSA_GEN_KEYS);
+	predictor_gen_random(&pred, 1, pred_priv);
+	if (res != KIRK_OPERATION_SUCCESS || memcmp(kp12.private_key, pred_priv, 20) != 0) {
+		printf("State-sync CMD12 private key prediction FAIL!\n");
+		return -1;
+	}
+
+	/* 4f. CMD16 (0x10) ECDSA Sign -> 2 PRNG steps (mod KIRK11_NP) directly for nonce k */
+	KIRK_CMD16_BUFFER req16;
+	ECDSA_SIG sig16, exp_sig16;
+	KIRK_CMD17_BUFFER req17;
+	u8 pred_k[20];
+	encrypt_kirk16_private(req16.enc_private, kp12.private_key);
+	for (int i = 0; i < 20; i++) req16.message_hash[i] = (u8)(0x55 ^ i);
+
+	res = sceUtilsBufferCopyWithRange((u8*)&sig16, sizeof(sig16), (const u8*)&req16, sizeof(req16), KIRK_CMD_ECDSA_SIGN);
+	predictor_gen_random(&pred, 1, pred_k);
+	if (res != KIRK_OPERATION_SUCCESS) {
+		printf("CMD16 sign FAIL (%d)\n", res);
+		return -1;
+	}
+	/* Verify signature via CMD17 (which also sets active curve to Curve 2) */
+	memcpy(&req17.public_key, &kp12.public_key, sizeof(ECDSA_POINT));
+	memcpy(req17.message_hash, req16.message_hash, 20);
+	memcpy(&req17.signature, &sig16, sizeof(ECDSA_SIG));
+	res = sceUtilsBufferCopyWithRange(0, 0, (const u8*)&req17, sizeof(req17), KIRK_CMD_ECDSA_VERIFY);
+	if (res != KIRK_OPERATION_SUCCESS) {
+		printf("CMD16/CMD17 verification FAIL (%d)\n", res);
+		return -1;
+	}
+	/* Verify exact nonce k matches hardware gen_random_bytes */
+	ecdsa_set_priv(kp12.private_key);
+	if (!ecdsa_sign_with_nonce(req16.message_hash, pred_k, exp_sig16.r, exp_sig16.s) ||
+	    memcmp(&sig16, &exp_sig16, sizeof(ECDSA_SIG)) != 0) {
+		printf("CMD16 hardware nonce k prediction mismatch!\n");
+		return -1;
+	}
+
+	/* 4g. Final CMD14 (0x0E) after CMD4 + CMD5 + CMD6 + CMD12 + CMD16 -> zero state drift */
+	res = sceUtilsBufferCopyWithRange(actual_rnd, sizeof(actual_rnd), 0, 0, KIRK_CMD_PRNG);
+	predictor_gen_random(&pred, 1, pred_rnd);
+	if (res != KIRK_OPERATION_SUCCESS || memcmp(actual_rnd, pred_rnd, 20) != 0) {
+		printf("Final state-sync CMD14 prediction after mixed traffic FAIL!\n");
+		return -1;
+	}
+
+	printf("KIRK 15 & State-Synchronized PRNG Prediction (CMD14/4/5/6/12/16): PASS\n");
+	return 0;
+}
+
 void run_benchmarks(void) {
 	printf("\n================ Running Performance Benchmarks ================\n");
 	clock_t start, end;
@@ -871,6 +1178,11 @@ int main(int argc, char  *argv[])
 
 	printf("\nTesting ECC Point on Curve...\n");
 	test_ecc_curve();
+
+	printf("\nTesting KIRK 15 (0x0F) and Mask-ROM FIPS 186-2 PRNG State Synchronization...\n");
+	if (test_kirk_rng_and_cmd15() != 0) {
+		return -1;
+	}
 
 	// Run performance benchmarks
 	run_benchmarks();

@@ -147,6 +147,12 @@ typedef struct
 
 typedef struct
 {
+    u8 counter[8];             // 0x00: 64-bit big-endian counter (C_in / C_0)
+    u8 seed[0x14];             // 0x08: 160-bit input seed / exported XKEY_0
+} KIRK_CMD15_BUFFER; // 0x1C
+
+typedef struct
+{
     u8 enc_private[0x20];      // 0x00
     u8 message_hash[0x14];     // 0x20
 } KIRK_CMD16_BUFFER; // 0x34
@@ -176,6 +182,7 @@ typedef struct
 #define KIRK_CMD_ECDSA_GEN_KEYS         12
 #define KIRK_CMD_ECDSA_MULTIPLY_POINT   13
 #define KIRK_CMD_PRNG                   14
+#define KIRK_CMD_INIT_PRNG              15
 #define KIRK_CMD_15                     15
 #define KIRK_CMD_ECDSA_SIGN             16
 #define KIRK_CMD_ECDSA_VERIFY           17
@@ -214,6 +221,7 @@ int kirk_CMD11(u8* outbuff, const u8* inbuff);
 int kirk_CMD12(u8* outbuff);
 int kirk_CMD13(u8* outbuff, const u8* inbuff);
 int kirk_CMD14(u8* outbuff);
+int kirk_CMD15(u8* outbuff, const u8* inbuff);
 int kirk_CMD16(u8* outbuff, const u8* inbuff);
 int kirk_CMD17(const u8* inbuff);
 int kirk_CMD18(const u8* inbuff);
@@ -226,6 +234,11 @@ int kirk_init2(const u8 *rnd_seed, u32 seed_size, u32 fuseid_90, u32 fuseid_94);
 // Helper functions
 const u8* kirk_4_7_get_key(int key_type);
 void hex_dump(const char* str, const u8* buf, int size);
+void kirk_fips186_2_g_sha1(const u8 xval[20], u8 out[20]);
+void kirk_mod320_160_be(const u8 num320[40], const u32 mod_w[5], u8 rem160[20]);
+int  kirk_prng_gen_random_bytes(int use_user_curve, u8 outbuff[20]);
+void kirk_set_trng_regs(const u32 regs[8]);
+void kirk_get_trng_regs(u32 regs[8]);
 
 // SCE-like wrapper
 int sceUtilsBufferCopyWithRange(u8* outbuff, int outsize, const u8* inbuff, int insize, int cmd);

@@ -208,6 +208,7 @@ typedef struct
 // KIRK service functions
 int kirk_CMD0(u8* outbuff, const u8* inbuff);
 int kirk_CMD1(u8* outbuff, const u8* inbuff);
+int kirk_CMD2(u8* outbuff, const u8* inbuff);
 int kirk_CMD3(u8* outbuff, const u8* inbuff);
 
 int kirk_CMD4(u8* outbuff, const u8* inbuff);
@@ -236,6 +237,12 @@ int kirk_init2(const u8 *rnd_seed, u32 seed_size, u32 fuseid_90, u32 fuseid_94);
  * reconstructing the exact internal mesh and PRNG state without calling 0x0F or using TRNG.
  */
 int kirk_init_from_cmd15(const u8 *cmd15_out, u32 fuseid_90, u32 fuseid_94);
+
+/* Controls kirk_CMD4 keyseed ceiling:
+ *   0 (default): open range 0x00..0x7F (keyvault slots 4..0x83)
+ *   1: strict original mask-ROM ceiling 0x00..0x3F (keyvault slots 4..0x43)
+ */
+extern int g_kirk4_strict_mode;
 
 // Helper functions
 const u8* kirk_4_7_get_key(int key_type);

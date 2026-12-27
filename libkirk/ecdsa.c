@@ -890,12 +890,39 @@ void ecdsa_sign(const uint8_t* hash, uint8_t* R, uint8_t* S) {
 }
 
 /**
+ * Validate that an EC point is finite, has coordinates in [0, prime - 1],
+ * and satisfies y^2 == x^3 + a*x + b (mod prime) on the active curve.
+ */
+static int ec_point_is_on_active_curve(const ec_point_t* pt)
+{
+    bigint160_t lhs, rhs, tmp;
+
+    if (!pt || pt->infinity) return 0;
+    if (bigint_compare(&pt->x, &prime) >= 0 || bigint_compare(&pt->y, &prime) >= 0) return 0;
+
+    bigint_mod_mul(&tmp, &pt->x, &pt->x, &prime);
+    bigint_mod_mul(&rhs, &tmp, &pt->x, &prime);      /* x^3 mod p */
+    bigint_mod_mul(&tmp, &pt->x, &curve_a, &prime);  /* a*x mod p */
+    bigint_add(&rhs, &rhs, &tmp);
+    bigint_add(&rhs, &rhs, &curve_b);
+    bigint_mod(&rhs, &rhs, &prime);                  /* (x^3 + a*x + b) mod p */
+
+    bigint_mod_mul(&lhs, &pt->y, &pt->y, &prime);    /* y^2 mod p */
+    return bigint_is_equal(&lhs, &rhs);
+}
+
+/**
  * ECDSA signature verification
  * Returns 1 if signature is valid, 0 otherwise
  */
 int ecdsa_verify(const uint8_t* hash, const uint8_t* r, const uint8_t* s)
 {
     bigint160_t r_sig, s_sig, message_hash;
+
+    if (!ec_point_is_on_active_curve(&pub_key)) {
+        return 0;
+    }
+
     bigint_from_hexbuf(&r_sig, r, 20);
     bigint_from_hexbuf(&s_sig, s, 20);
     bigint_from_hexbuf(&message_hash, hash, 20);
@@ -918,9 +945,16 @@ int ecdsa_verify(const uint8_t* hash, const uint8_t* r, const uint8_t* s)
 
     // Calculate point = u1*G + u2*Q
     ec_point_t point1, point2, point_result;
+    bigint_set_zero(&point_result.x);
+    bigint_set_zero(&point_result.y);
+    point_result.infinity = 1;
+
     ec_point_mul(&point1, &u1, &base_point);
     ec_point_mul(&point2, &u2, &pub_key);
     ec_point_add(&point_result, &point1, &point2);
+    if (point_result.infinity) {
+        return 0;
+    }
 
     // Check if point_result.x mod n == r
     bigint_mod(&temp, &point_result.x, &order_n);
@@ -968,9 +1002,18 @@ void ec_priv_to_pub(uint8_t* k, uint8_t* Q)
 {
     bigint160_t d;
     ec_point_t ec_temp;
+    bigint_set_zero(&ec_temp.x);
+    bigint_set_zero(&ec_temp.y);
+    ec_temp.infinity = 1;
+
     bigint_from_hexbuf(&d, k, 21);
     bigint_mod(&d, &d, &order_n);
     ec_point_mul(&ec_temp, &d, &base_point);
+    if (ec_temp.infinity) {
+        memset(Q, 0, 40);
+        bigint_to_hexbuf(k, &d, 21);
+        return;
+    }
 
     // Copy the result
     bigint_to_hexbuf(Q, &ec_temp.x, 20);
@@ -985,8 +1028,16 @@ void ec_pub_mult(const uint8_t* k, uint8_t* Q)
 {
     bigint160_t scalar;
     ec_point_t ec_temp;
+    bigint_set_zero(&ec_temp.x);
+    bigint_set_zero(&ec_temp.y);
+    ec_temp.infinity = 1;
+
     bigint_from_hexbuf(&scalar, k, 21);
     ec_point_mul(&ec_temp, &scalar, &pub_key);
+    if (ec_temp.infinity) {
+        memset(Q, 0, 40);
+        return;
+    }
 
     // Copy the result
     bigint_to_hexbuf(Q, &ec_temp.x, 20);

@@ -642,7 +642,7 @@ static void predictor_step(rng_predictor_t *pred, u8 prng_out[20]) {
 
 static void predictor_gen_random(rng_predictor_t *pred, int use_user_curve, u8 out_20b[20]) {
 	static const u32 kirk1_np[5]  = {0xFFFFFFFFu, 0xFFFFFFFFu, 0x0001B5C6u, 0x17F290EAu, 0xE1DBAD8Fu};
-	static const u32 kirk11_np[5] = {0xFFFFFFFFu, 0xFFFFF7FEu, 0xFFFFB5AEu, 0x3C523E23u, 0x944F2127u};
+	static const u32 kirk11_np[5] = {0xFFFFFFFFu, 0xFFFFFFFEu, 0xFFFFB5AEu, 0x3C523E63u, 0x944F2127u};
 	const u32 *mod = use_user_curve ? kirk11_np : kirk1_np;
 	u8 draw320[40];
 
@@ -1011,6 +1011,254 @@ int test_kirk_rng_and_cmd15(void) {
 	return 0;
 }
 
+int test_rom_audit_fixes_and_cmd2(void) {
+	int res;
+
+	/* 1. Dispatcher unknown command must return KIRK_INVALID_OPERATION (0x0D) */
+	res = sceUtilsBufferCopyWithRange(NULL, 0, NULL, 0, 0x99);
+	if (res != KIRK_INVALID_OPERATION) {
+		printf("Dispatcher invalid command return code FAIL (got 0x%X, expected 0x%X)\n", res, KIRK_INVALID_OPERATION);
+		return -1;
+	}
+
+	/* 2. kirk_CMD0 (kbooti): length == 0 -> KIRK_DATA_SIZE_ZERO, CMAC over src+0x10 (align_16(len)+2), exact len decrypt */
+	{
+		u8 kb_buf[0x12 + 0x20];
+		u8 kb_out[32];
+		u8 zero_key[16] = {0};
+		static const char kb_msg_str[] = "KBOOTI_EXACT_19B!!!";
+		const u8 *kb_msg = (const u8*)kb_msg_str;
+		AES_ctx body_ctx, cmac_ctx;
+
+		memset(kb_buf, 0, sizeof(kb_buf));
+		if (sceUtilsBufferCopyWithRange(kb_out, sizeof(kb_out), kb_buf, sizeof(kb_buf), KIRK_CMD_0_DEVKIT_DECRYPT) != KIRK_DATA_SIZE_ZERO) {
+			printf("kirk_CMD0 length==0 check FAIL!\n");
+			return -1;
+		}
+
+		/* Build valid 19-byte kbooti image under placeholder keyvault[0]/keyvault[1] = {0} */
+		KIRK_KBOOTI_HEADER *kb_hdr = (KIRK_KBOOTI_HEADER*)kb_buf;
+		kb_hdr->length = 19;
+		memcpy(kb_buf + 0x12, kb_msg, 19);
+		AES_set_key(&body_ctx, zero_key, 128);
+		AES_cbc_encrypt(&body_ctx, kb_buf + 0x12, kb_buf + 0x12, 32);
+
+		AES_set_key(&cmac_ctx, zero_key, 128);
+		AES_CMAC(&cmac_ctx, kb_buf + 0x10, 32 + 2, kb_hdr->cmac);
+
+		memset(kb_out, 0xCC, sizeof(kb_out));
+		res = sceUtilsBufferCopyWithRange(kb_out, sizeof(kb_out), kb_buf, sizeof(kb_buf), KIRK_CMD_0_DEVKIT_DECRYPT);
+		if (res != KIRK_OPERATION_SUCCESS || memcmp(kb_out, kb_msg, 19) != 0 || kb_out[19] != 0xCC) {
+			printf("kirk_CMD0 hardware CMAC/decrypt exact-length check FAIL (res=%d)!\n", res);
+			return -1;
+		}
+		printf("KIRK 0 Hardware CMAC Layout & Exact-Length Decrypt: PASS\n");
+	}
+
+	/* 3. kirk_CMD4 g_kirk4_strict_mode toggle & CMD4..9 keyseed bit-masking (0x0300 / 0xFF) */
+	{
+		u8 cbc_buf[0x24];
+		memset(cbc_buf, 0, sizeof(cbc_buf));
+		KIRK_AES128CBC_HEADER *h = (KIRK_AES128CBC_HEADER*)cbc_buf;
+		h->mode = KIRK_MODE_ENCRYPT_CBC;
+		h->data_size = 16;
+
+		/* Default g_kirk4_strict_mode == 0 (open range 0x00..0x7F) */
+		if (g_kirk4_strict_mode != 0) {
+			printf("g_kirk4_strict_mode default value FAIL!\n");
+			return -1;
+		}
+		h->keyseed = (int)0xDEAD0045u; /* upper bits ignored, (seed & 0x0300)==0, slot = 0x45 */
+		if (kirk_CMD4(cbc_buf, cbc_buf) != KIRK_OPERATION_SUCCESS) {
+			printf("kirk_CMD4 open-range / upper-bit mask check FAIL!\n");
+			return -1;
+		}
+		if (kirk_CMD7(cbc_buf, cbc_buf) != KIRK_OPERATION_SUCCESS) {
+			printf("kirk_CMD7 upper-bit mask decrypt check FAIL!\n");
+			return -1;
+		}
+
+		/* Slot >= 0x80 in open mode -> KIRK_INVALID_SEED_CODE (0x0E) for CMD4, KIRK_INVALID_SIZE (0x0F) for CMD7 */
+		h->mode = KIRK_MODE_ENCRYPT_CBC;
+		h->keyseed = 0x80;
+		if (kirk_CMD4(cbc_buf, cbc_buf) != KIRK_INVALID_SEED_CODE) {
+			printf("kirk_CMD4 slot 0x80 error code FAIL!\n");
+			return -1;
+		}
+		h->mode = KIRK_MODE_DECRYPT_CBC;
+		if (kirk_CMD7(cbc_buf, cbc_buf) != KIRK_INVALID_SIZE) {
+			printf("kirk_CMD7 slot 0x80 error code FAIL!\n");
+			return -1;
+		}
+
+		/* Non-zero selector bits (seed & 0x0300) != 0 -> KIRK_INVALID_MODE (0x02) for both CMD4 and CMD7 */
+		h->mode = KIRK_MODE_ENCRYPT_CBC;
+		h->keyseed = 0x100;
+		if (kirk_CMD4(cbc_buf, cbc_buf) != KIRK_INVALID_MODE) {
+			printf("kirk_CMD4 keyseed 0x100 mode check FAIL!\n");
+			return -1;
+		}
+		h->mode = KIRK_MODE_DECRYPT_CBC;
+		if (kirk_CMD7(cbc_buf, cbc_buf) != KIRK_INVALID_MODE) {
+			printf("kirk_CMD7 keyseed 0x100 mode check FAIL!\n");
+			return -1;
+		}
+
+		/* Strict mask-ROM ceiling g_kirk4_strict_mode = 1 -> slots 0x00..0x3F allowed, 0x40 rejected with 0x0E */
+		g_kirk4_strict_mode = 1;
+		h->mode = KIRK_MODE_ENCRYPT_CBC;
+		h->keyseed = 0x3F;
+		res = kirk_CMD4(cbc_buf, cbc_buf);
+		h->mode = KIRK_MODE_ENCRYPT_CBC;
+		h->keyseed = 0x40;
+		int res_40 = kirk_CMD4(cbc_buf, cbc_buf);
+		g_kirk4_strict_mode = 0;
+		if (res != KIRK_OPERATION_SUCCESS || res_40 != KIRK_INVALID_SEED_CODE) {
+			printf("g_kirk4_strict_mode ceiling toggle FAIL (0x3F->%d, 0x40->%d)!\n", res, res_40);
+			return -1;
+		}
+
+		/* CMD5/CMD8 ignore low byte & upper bits when (seed & 0x0300) == 0x0100 */
+		h->mode = KIRK_MODE_ENCRYPT_CBC;
+		h->keyseed = (int)0xBEEF012Au;
+		if (kirk_CMD5(cbc_buf, cbc_buf) != KIRK_OPERATION_SUCCESS ||
+		    kirk_CMD8(cbc_buf, cbc_buf) != KIRK_OPERATION_SUCCESS) {
+			printf("kirk_CMD5/8 keyseed bit-mask check FAIL!\n");
+			return -1;
+		}
+		printf("KIRK 4..9 Keyseed Bit-Masking & g_kirk4_strict_mode Toggle: PASS\n");
+	}
+
+	/* 4. kirk_CMD2 (0x02): Mode-2 -> Mode-3 re-encryption (CMAC & ECDSA out), unaligned data_offset, CMD10 header-only, PRNG sync */
+	{
+		static const char cmd2_msg_str[] = "KIRK2_TO_KIRK3_UNALIGNED!"; /* 25 bytes */
+		const u8 *cmd2_msg = (const u8*)cmd2_msg_str;
+		const u32 data_size = 25;
+		const u32 data_offset = 6; /* unaligned data_offset -> tests get_offset_30 align_16(0x30 + 25 + 6) = 0x50! */
+		const int chk_size = 32;
+		const int data_hash_len = 0x30 + 32; /* round_up(25 + 6, 16) = 32 */
+		u8 slot3_zero[16] = {0};
+		u8 plain_keys[32];
+		u8 mode2_cmac_in[0x100];
+		u8 mode2_ecdsa_in[0x100];
+		u8 mode3_out[0x100];
+		u8 hdr_only[0x90];
+		u8 dec_out[32];
+		KIRK_CMD15_BUFFER seed_in, seed_out;
+		u8 pck6[16], prng_tmp[20], pred_k_hdr[20], pred_k_data[20], actual_0xe[20], pred_0xe[20];
+		rng_predictor_t pred;
+		AES_ctx body_ctx, cmac_ctx, slot3_ctx;
+
+		for (int i = 0; i < 32; i++) plain_keys[i] = (u8)(0x10 + i);
+
+		/* Build valid Mode-2 CMAC input block encrypted under keyvault[3] ({0}) */
+		memset(mode2_cmac_in, 0, sizeof(mode2_cmac_in));
+		KIRK_CMD1_HEADER *m2h = (KIRK_CMD1_HEADER*)mode2_cmac_in;
+		m2h->mode = KIRK_MODE_CMD2;
+		m2h->ecdsa_hash = 0x00; /* bit 0 = CMAC input, bit 1 = CMAC output */
+		m2h->data_size = data_size;
+		m2h->data_offset = data_offset;
+		memcpy(mode2_cmac_in + 0x90 + data_offset, cmd2_msg, data_size);
+
+		AES_set_key(&body_ctx, plain_keys, 128);
+		AES_cbc_encrypt(&body_ctx, mode2_cmac_in + 0x90 + data_offset, mode2_cmac_in + 0x90 + data_offset, chk_size);
+
+		AES_set_key(&cmac_ctx, plain_keys + 16, 128);
+		AES_CMAC(&cmac_ctx, mode2_cmac_in + 0x60, 0x30, m2h->CMAC_header_hash);
+		AES_CMAC(&cmac_ctx, mode2_cmac_in + 0x60, data_hash_len, m2h->CMAC_data_hash);
+
+		AES_set_key(&slot3_ctx, slot3_zero, 128);
+		AES_cbc_encrypt(&slot3_ctx, plain_keys, mode2_cmac_in, 32);
+
+		/* Also build Mode-2 block with ecdsa_hash = 0x02 (CMAC input -> ECDSA output!) */
+		memcpy(mode2_ecdsa_in, mode2_cmac_in, sizeof(mode2_cmac_in));
+		KIRK_CMD1_HEADER *m2e = (KIRK_CMD1_HEADER*)mode2_ecdsa_in;
+		m2e->ecdsa_hash = 0x02;
+		AES_CMAC(&cmac_ctx, mode2_ecdsa_in + 0x60, 0x30, m2e->CMAC_header_hash);
+		AES_CMAC(&cmac_ctx, mode2_ecdsa_in + 0x60, data_hash_len, m2e->CMAC_data_hash);
+		AES_cbc_encrypt(&slot3_ctx, plain_keys, mode2_ecdsa_in, 32);
+
+		/* Reseed PRNG via CMD15 and attach predictor */
+		memset(&seed_in, 0x5C, sizeof(seed_in));
+		kirk_CMD15((u8*)&seed_out, (const u8*)&seed_in);
+		generate_key_from_mesh(pck6, 6);
+		predictor_init_from_cmd15(&pred, pck6, (const u8*)&seed_out);
+
+		/* 4a. Run CMD2 in CMAC output mode (consumes exact 3 PRNG steps) */
+		res = sceUtilsBufferCopyWithRange(mode3_out, sizeof(mode3_out), mode2_cmac_in, sizeof(mode2_cmac_in), KIRK_CMD_2);
+		predictor_step(&pred, prng_tmp); /* Step 1: body key */
+		predictor_step(&pred, prng_tmp); /* Step 2: CMAC key */
+		predictor_step(&pred, prng_tmp); /* Step 3: do_aes_0_IV */
+		if (res != KIRK_OPERATION_SUCCESS || ((KIRK_CMD1_HEADER*)mode3_out)->mode != KIRK_MODE_CMD3) {
+			printf("kirk_CMD2 CMAC output mode FAIL (res=%d)\n", res);
+			return -1;
+		}
+		/* Standalone 0x90-byte header must pass kirk_CMD10 without body bytes */
+		memcpy(hdr_only, mode3_out, 0x90);
+		if (kirk_CMD10(hdr_only) != KIRK_OPERATION_SUCCESS) {
+			printf("kirk_CMD10 header-only verification on CMD2 CMAC output FAIL!\n");
+			return -1;
+		}
+		memset(dec_out, 0xEE, sizeof(dec_out));
+		if (kirk_CMD3(dec_out, mode3_out) != KIRK_OPERATION_SUCCESS ||
+		    memcmp(dec_out, cmd2_msg, data_size) != 0 || dec_out[data_size] != 0xEE) {
+			printf("kirk_CMD3 decrypt of CMD2 CMAC output FAIL!\n");
+			return -1;
+		}
+
+		/* 4b. Run CMD2 in ECDSA output mode (in_flags = 0x02 -> out_flags = 0x03; consumes exact 6 PRNG steps) */
+		res = sceUtilsBufferCopyWithRange(mode3_out, sizeof(mode3_out), mode2_ecdsa_in, sizeof(mode2_ecdsa_in), KIRK_CMD_2);
+		predictor_step(&pred, prng_tmp);          /* Step 1: body key */
+		predictor_step(&pred, prng_tmp);          /* Step 2: do_aes_0_IV */
+		predictor_gen_random(&pred, 0, pred_k_hdr);  /* Steps 3..4: header ECDSA k (mod KIRK1_NP) */
+		predictor_gen_random(&pred, 0, pred_k_data); /* Steps 5..6: data ECDSA k (mod KIRK1_NP) */
+		if (res != KIRK_OPERATION_SUCCESS ||
+		    ((KIRK_CMD1_HEADER*)mode3_out)->mode != KIRK_MODE_CMD3 ||
+		    ((KIRK_CMD1_HEADER*)mode3_out)->ecdsa_hash != 0x03) {
+			printf("kirk_CMD2 ECDSA output mode FAIL (res=%d, flags=0x%02X)\n",
+			       res, ((KIRK_CMD1_HEADER*)mode3_out)->ecdsa_hash);
+			return -1;
+		}
+		/* Standalone 0x90-byte header with ecdsa_hash == 0x03 (bit 0 set!) must pass kirk_CMD10 */
+		memcpy(hdr_only, mode3_out, 0x90);
+		if (kirk_CMD10(hdr_only) != KIRK_OPERATION_SUCCESS) {
+			printf("kirk_CMD10 header-only verification on CMD2 ECDSA output (flags=0x03) FAIL!\n");
+			return -1;
+		}
+		memset(dec_out, 0xDD, sizeof(dec_out));
+		if (kirk_CMD3(dec_out, mode3_out) != KIRK_OPERATION_SUCCESS ||
+		    memcmp(dec_out, cmd2_msg, data_size) != 0 || dec_out[data_size] != 0xDD) {
+			printf("kirk_CMD3 decrypt of CMD2 ECDSA output (flags=0x03, unaligned offset) FAIL!\n");
+			return -1;
+		}
+
+		/* Verify zero PRNG drift after CMD2 CMAC (3 steps) + CMD2 ECDSA (6 steps) */
+		kirk_CMD14(actual_0xe);
+		predictor_gen_random(&pred, 1, pred_0xe);
+		if (memcmp(actual_0xe, pred_0xe, 20) != 0) {
+			printf("PRNG state sync after CMD2 CMAC + CMD2 ECDSA FAIL!\n");
+			return -1;
+		}
+		printf("KIRK 2 (CMAC & ECDSA Re-Sign, Unaligned Offset, CMD10 Header-Only, PRNG Sync): PASS\n");
+	}
+
+	/* 5. kirk_CMD17 (0x11) invalid-curve public key rejection */
+	{
+		KIRK_CMD17_BUFFER bad_ver;
+		memset(&bad_ver, 0, sizeof(bad_ver));
+		bad_ver.signature.r[19] = 1;
+		bad_ver.signature.s[19] = 1;
+		/* (0, 0) is not on Curve 0x11 */
+		if (kirk_CMD17((const u8*)&bad_ver) != KIRK_SIG_CHECK_INVALID) {
+			printf("kirk_CMD17 off-curve (0,0) public key rejection FAIL!\n");
+			return -1;
+		}
+		printf("KIRK 17 Off-Curve Public Key Rejection: PASS\n");
+	}
+
+	return 0;
+}
+
 void run_benchmarks(void) {
 	printf("\n================ Running Performance Benchmarks ================\n");
 	clock_t start, end;
@@ -1271,21 +1519,28 @@ int main(int argc, char  *argv[])
 		printf("Kirk10 ECDSA Private Signature Check FAIL (%d)!\n", res);
 		return -1;
 	}
+	u8 preserved_byte_38 = sample_kirk1_ecdsa[0x26];
 	res = sceUtilsBufferCopyWithRange(sample_kirk1_ecdsa, 320, (u8*)sample_kirk1_ecdsa, 320, 0x1);
 	printf("Signature check returned %d\n", res);
-	if (res) {
-		printf("Signature FAIL!\n");
+	if (res || memcmp(sample_kirk1_ecdsa, "This is a proper ECDSA signed message!", 0x26) != 0 ||
+	    sample_kirk1_ecdsa[0x26] != preserved_byte_38) {
+		printf("Signature / Exact-Length Decrypt FAIL!\n");
 		return -1;
 	} else {
 		printf("Signature VALID!\n");
 	}
-	printf("%s\n", sample_kirk1_ecdsa);
+	printf("%.*s\n", 0x26, (const char*)sample_kirk1_ecdsa);
 
 	printf("\nTesting ECC Point on Curve...\n");
 	test_ecc_curve();
 
 	printf("\nTesting KIRK 15 (0x0F) and Mask-ROM FIPS 186-2 PRNG State Synchronization...\n");
 	if (test_kirk_rng_and_cmd15() != 0) {
+		return -1;
+	}
+
+	printf("\nTesting Mask-ROM Audit Fixes and KIRK 2 Re-Signing...\n");
+	if (test_rom_audit_fixes_and_cmd2() != 0) {
 		return -1;
 	}
 

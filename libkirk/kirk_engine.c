@@ -223,6 +223,10 @@ static const u8 priv1[20] = {
     0x27, 0x4F, 0x98, 0x3D
 };
 
+/* UNKNOWN KIRK 2 ECDSA input verification public key (hw_curve_param_id 2 & 3) */
+static const u8 Px2[20] = {0};
+static const u8 Py2[20] = {0};
+
 static const u8 Px3[20] = {
     0x91, 0x5D, 0xEF, 0xBD, 0x37, 0x89, 0x71, 0xEA,
     0x0C, 0x04, 0x1B, 0xC9, 0xEA, 0x55, 0xBF, 0x5E,
@@ -253,16 +257,18 @@ typedef struct kirk_rng_state
     int seeded;      /* kirk_semaphor bit 0 (PRNG_SEEDED) */
 } kirk_rng_state_t;
 
-/* ROM use_kirk1_np (0x1474) and use_kirk11_np (0x14B8) 160-bit moduli (big-endian words).
- * Note: KIRK11_NP intentionally matches the mask-ROM constants at 0x14D8/0x14E8
- * (differs in 2 bits from Curve 0x11 group order ec_N2).
+/* ROM use_kirk1_np (0x1474) and use_kirk11_np (0x14B8) 160-bit moduli (big-endian words),
+ * using the verified silicon constants from kirk-original-rom-perfect.bin.
  */
 static const u32 KIRK1_NP[5] = {
     0xFFFFFFFFu, 0xFFFFFFFFu, 0x0001B5C6u, 0x17F290EAu, 0xE1DBAD8Fu
 };
 static const u32 KIRK11_NP[5] = {
-    0xFFFFFFFFu, 0xFFFFF7FEu, 0xFFFFB5AEu, 0x3C523E23u, 0x944F2127u
+    0xFFFFFFFFu, 0xFFFFFFFEu, 0xFFFFB5AEu, 0x3C523E63u, 0x944F2127u
 };
+
+/* 0 (default) = open CMD4 keyseed range 0x00..0x7F; 1 = strict original mask-ROM ceiling 0x00..0x3F */
+int g_kirk4_strict_mode = 0;
 
 /* Dummy hardware TRNG output registers (hw_dev4 @ 0xE000110C..0xE000112B):
  *   regs[0..3] = hw_dev4_outblock0 (0xE000110C..0xE0001118)
@@ -567,7 +573,24 @@ static int kirk_is_valid_curve2_scalar(const u8 scalar[20])
 
 /* ------------------------- IMPLEMENTATION ------------------------- */
 
-static void kirk_sign_ecdsa_header(u8* outbuff, const u8* priv_key, int chk_size)
+/* ROM get_offset_30 (0x17C4): align_16(0x30 + data_size + data_offset). Returns -1 on overflow. */
+static int kirk_get_data_hash_len(u32 data_size, u32 data_offset)
+{
+    u64 span = (u64)data_size + (u64)data_offset;
+    u64 aligned_span = (span + 15ULL) & ~15ULL;
+    u64 total = 0x30ULL + aligned_span;
+    if (total > 0x7FFFFFFFULL) return -1;
+    return (int)total;
+}
+
+static int kirk_get_aligned_body_size(u32 data_size)
+{
+    u64 aligned = ((u64)data_size + 15ULL) & ~15ULL;
+    if (aligned > 0x7FFFFFFFULL) return -1;
+    return (int)aligned;
+}
+
+static void kirk_sign_ecdsa_header(u8* outbuff, const u8* priv_key, int data_hash_len)
 {
     SHA_CTX sha;
     KIRK_CMD1_ECDSA_HEADER* eheader = (KIRK_CMD1_ECDSA_HEADER*)outbuff;
@@ -583,7 +606,7 @@ static void kirk_sign_ecdsa_header(u8* outbuff, const u8* priv_key, int chk_size
     ecdsa_sign(header_hash, eheader->header_sig_r, eheader->header_sig_s);
 
     SHAInit(&sha);
-    SHAUpdate(&sha, outbuff + 0x60, 0x30 + chk_size + eheader->data_offset);
+    SHAUpdate(&sha, outbuff + 0x60, data_hash_len);
     SHAFinal(data_hash, &sha);
     ecdsa_sign(data_hash, eheader->data_sig_r, eheader->data_sig_s);
 }
@@ -597,19 +620,35 @@ int kirk_CMD1ENC(u8* outbuff, const u8* inbuff, int size, int generate_trash)
     if (in_header->mode != KIRK_MODE_CMD1) return KIRK_INVALID_MODE;
     if (in_header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
 
+    u32 data_size = in_header->data_size;
+    u32 data_offset = in_header->data_offset;
+    int chk_size = kirk_get_aligned_body_size(data_size);
+    int data_hash_len = kirk_get_data_hash_len(data_size, data_offset);
+    if (chk_size < 0 || data_hash_len < 0) return KIRK_INVALID_SIZE;
+    if ((u64)size < (u64)sizeof(KIRK_CMD1_HEADER) + (u64)data_offset + (u64)data_size) return KIRK_INVALID_SIZE;
+
     header_keys plain_keys;
     memcpy(&plain_keys, inbuff, sizeof(header_keys));
 
+    int copy_len = (int)(sizeof(KIRK_CMD1_HEADER) + data_offset + data_size);
+    int total_out_end = 0x60 + data_hash_len;
+    int body_enc_end = (int)sizeof(KIRK_CMD1_HEADER) + (int)data_offset + chk_size;
+    int zero_end = (total_out_end > body_enc_end) ? total_out_end : body_enc_end;
+
     if (outbuff != inbuff)
     {
-        memcpy(outbuff, inbuff, size);
+        memcpy(outbuff, inbuff, (size_t)copy_len);
+    }
+    if (zero_end > copy_len)
+    {
+        memset(outbuff + copy_len, 0, (size_t)(zero_end - copy_len));
     }
 
     KIRK_CMD1_HEADER* header = (KIRK_CMD1_HEADER*)outbuff;
 
     if (generate_trash)
     {
-        int fillsize = (int)header->data_offset;
+        int fillsize = (int)data_offset;
         int i = 0;
         u8 temp[0x14];
         while (fillsize > 0x14)
@@ -622,21 +661,18 @@ int kirk_CMD1ENC(u8* outbuff, const u8* inbuff, int size, int generate_trash)
         if (fillsize > 0)
         {
             kirk_CMD14(temp);
-            memcpy(outbuff + sizeof(KIRK_CMD1_HEADER) + i, temp, fillsize);
+            memcpy(outbuff + sizeof(KIRK_CMD1_HEADER) + i, temp, (size_t)fillsize);
         }
     }
 
-    int chk_size = (int)header->data_size;
-    if (chk_size % 16) chk_size += 16 - (chk_size % 16);
-
     AES_ctx k1;
     AES_set_key(&k1, plain_keys.AES, 128);
-    AES_cbc_encrypt(&k1, inbuff + sizeof(KIRK_CMD1_HEADER) + header->data_offset,
-                    outbuff + sizeof(KIRK_CMD1_HEADER) + header->data_offset, chk_size);
+    AES_cbc_encrypt(&k1, outbuff + sizeof(KIRK_CMD1_HEADER) + data_offset,
+                    outbuff + sizeof(KIRK_CMD1_HEADER) + data_offset, chk_size);
 
-    if (header->ecdsa_hash == 1)
+    if ((header->ecdsa_hash & 1) != 0)
     {
-        kirk_sign_ecdsa_header(outbuff, priv1, chk_size);
+        kirk_sign_ecdsa_header(outbuff, priv1, data_hash_len);
         AES_cbc_encrypt(&aes_kirk1, plain_keys.AES, outbuff, 16);
     }
     else
@@ -647,7 +683,7 @@ int kirk_CMD1ENC(u8* outbuff, const u8* inbuff, int size, int generate_trash)
 
         AES_set_key(&cmac_key, plain_keys.CMAC, 128);
         AES_CMAC(&cmac_key, outbuff + 0x60, 0x30, cmac_header_hash);
-        AES_CMAC(&cmac_key, outbuff + 0x60, 0x30 + chk_size + header->data_offset, cmac_data_hash);
+        AES_CMAC(&cmac_key, outbuff + 0x60, data_hash_len, cmac_data_hash);
 
         memcpy(header->CMAC_header_hash, cmac_header_hash, 16);
         memcpy(header->CMAC_data_hash, cmac_data_hash, 16);
@@ -667,19 +703,35 @@ int kirk_CMD3ENC(u8* outbuff, const u8* inbuff, int size, int generate_trash)
     if (in_header->mode != KIRK_MODE_CMD3) return KIRK_INVALID_MODE;
     if (in_header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
 
+    u32 data_size = in_header->data_size;
+    u32 data_offset = in_header->data_offset;
+    int chk_size = kirk_get_aligned_body_size(data_size);
+    int data_hash_len = kirk_get_data_hash_len(data_size, data_offset);
+    if (chk_size < 0 || data_hash_len < 0) return KIRK_INVALID_SIZE;
+    if ((u64)size < (u64)sizeof(KIRK_CMD1_HEADER) + (u64)data_offset + (u64)data_size) return KIRK_INVALID_SIZE;
+
     header_keys plain_keys;
     memcpy(&plain_keys, inbuff, sizeof(header_keys));
 
+    int copy_len = (int)(sizeof(KIRK_CMD1_HEADER) + data_offset + data_size);
+    int total_out_end = 0x60 + data_hash_len;
+    int body_enc_end = (int)sizeof(KIRK_CMD1_HEADER) + (int)data_offset + chk_size;
+    int zero_end = (total_out_end > body_enc_end) ? total_out_end : body_enc_end;
+
     if (outbuff != inbuff)
     {
-        memcpy(outbuff, inbuff, size);
+        memcpy(outbuff, inbuff, (size_t)copy_len);
+    }
+    if (zero_end > copy_len)
+    {
+        memset(outbuff + copy_len, 0, (size_t)(zero_end - copy_len));
     }
 
     KIRK_CMD1_HEADER* header = (KIRK_CMD1_HEADER*)outbuff;
 
     if (generate_trash)
     {
-        int fillsize = (int)header->data_offset;
+        int fillsize = (int)data_offset;
         int i = 0;
         u8 temp[0x14];
         while (fillsize > 0x14)
@@ -692,25 +744,22 @@ int kirk_CMD3ENC(u8* outbuff, const u8* inbuff, int size, int generate_trash)
         if (fillsize > 0)
         {
             kirk_CMD14(temp);
-            memcpy(outbuff + sizeof(KIRK_CMD1_HEADER) + i, temp, fillsize);
+            memcpy(outbuff + sizeof(KIRK_CMD1_HEADER) + i, temp, (size_t)fillsize);
         }
     }
 
-    int chk_size = (int)header->data_size;
-    if (chk_size % 16) chk_size += 16 - (chk_size % 16);
-
     AES_ctx k1;
     AES_set_key(&k1, plain_keys.AES, 128);
-    AES_cbc_encrypt(&k1, inbuff + sizeof(KIRK_CMD1_HEADER) + header->data_offset,
-                    outbuff + sizeof(KIRK_CMD1_HEADER) + header->data_offset, chk_size);
+    AES_cbc_encrypt(&k1, outbuff + sizeof(KIRK_CMD1_HEADER) + data_offset,
+                    outbuff + sizeof(KIRK_CMD1_HEADER) + data_offset, chk_size);
 
     u8 genkey[16];
     generate_key_from_mesh(genkey, 0);
     AES_set_key(&k1, genkey, 128);
 
-    if (header->ecdsa_hash == 1)
+    if ((header->ecdsa_hash & 1) != 0)
     {
-        kirk_sign_ecdsa_header(outbuff, priv3, chk_size);
+        kirk_sign_ecdsa_header(outbuff, priv3, data_hash_len);
         AES_cbc_encrypt(&k1, plain_keys.AES, outbuff, 16);
     }
     else
@@ -721,7 +770,7 @@ int kirk_CMD3ENC(u8* outbuff, const u8* inbuff, int size, int generate_trash)
 
         AES_set_key(&cmac_key, plain_keys.CMAC, 128);
         AES_CMAC(&cmac_key, outbuff + 0x60, 0x30, cmac_header_hash);
-        AES_CMAC(&cmac_key, outbuff + 0x60, 0x30 + chk_size + header->data_offset, cmac_data_hash);
+        AES_CMAC(&cmac_key, outbuff + 0x60, data_hash_len, cmac_data_hash);
 
         memcpy(header->CMAC_header_hash, cmac_header_hash, 16);
         memcpy(header->CMAC_data_hash, cmac_data_hash, 16);
@@ -740,50 +789,113 @@ int kirk_CMD0(u8* outbuff, const u8* inbuff)
     AES_ctx bodykey;
     u8 cmachash[0x10];
 
+    /* ROM kirk0 (0x0540): length == 0 returns KIRK_DATA_SIZE_ZERO (0x10) */
+    if (header->length == 0) return KIRK_DATA_SIZE_ZERO;
+
+    /* ROM kirk0 (0x0558..0x05B8): CMAC under keyslot 1 starts at src + 0x10 (including u16 length)
+     * and covers align_16(length) + 2 bytes.
+     */
+    int cmac_len = round_up((int)header->length, 16) + 2;
     AES_set_key(&cmackey, keyvault[1], 128);
-    AES_set_key(&bodykey, keyvault[0], 128);
-    AES_CMAC(&cmackey, inbuff + sizeof(KIRK_KBOOTI_HEADER), header->length, cmachash);
+    AES_CMAC(&cmackey, inbuff + 0x10, cmac_len, cmachash);
     if (memcmp(cmachash, header->cmac, 16) != 0) return KIRK_NOT_ENABLED;
 
-    AES_cbc_decrypt(&bodykey, inbuff + sizeof(KIRK_KBOOTI_HEADER), outbuff, header->length);
+    /* ROM decrypt_kbooti_body (0x0324..0x038C): decrypts src + 0x12 under keyslot 0 and writes exact length bytes */
+    AES_set_key(&bodykey, keyvault[0], 128);
+    kirk_aes_cbc_decrypt_exact(&bodykey, inbuff + sizeof(KIRK_KBOOTI_HEADER), outbuff, (int)header->length);
     return KIRK_OPERATION_SUCCESS;
 }
 
-static int kirk_verify_ecdsa_sig(const u8* inbuff, const u8* px, const u8* py)
+/* ROM check_ecdsa_header (0x1688): verifies 0x30-byte header signature on Curve 1 */
+static int kirk_verify_ecdsa_header(const u8* inbuff, const u8* px, const u8* py)
 {
     SHA_CTX sha;
     const KIRK_CMD1_ECDSA_HEADER* eheader = (const KIRK_CMD1_ECDSA_HEADER*)inbuff;
     u8 pub_key[40];
     u8 header_hash[20];
-    u8 data_hash[20];
-    int chk_size;
 
     ecdsa_set_curve(ec_p, ec_a, ec_b1, ec_N1, Gx1, Gy1);
     memcpy(pub_key, px, 20);
     memcpy(pub_key + 20, py, 20);
     ecdsa_set_pub(pub_key);
 
-    chk_size = (int)eheader->data_size;
-    if (chk_size % 16) chk_size += 16 - (chk_size % 16);
-
     SHAInit(&sha);
-    SHAUpdate(&sha, (const u8*)eheader + 0x60, 0x30);
+    SHAUpdate(&sha, inbuff + 0x60, 0x30);
     SHAFinal(header_hash, &sha);
 
     if (!ecdsa_verify(header_hash, eheader->header_sig_r, eheader->header_sig_s))
     {
         return KIRK_HEADER_HASH_INVALID;
     }
+    return KIRK_OPERATION_SUCCESS;
+}
+
+/* ROM check_ecdsa_header (0x1688) + check_ecdsa_data (0x1734) */
+static int kirk_verify_ecdsa_full(const u8* inbuff, const u8* px, const u8* py)
+{
+    const KIRK_CMD1_ECDSA_HEADER* eheader = (const KIRK_CMD1_ECDSA_HEADER*)inbuff;
+    SHA_CTX sha;
+    u8 data_hash[20];
+
+    int ret = kirk_verify_ecdsa_header(inbuff, px, py);
+    if (ret != KIRK_OPERATION_SUCCESS) return ret;
+
+    int data_hash_len = kirk_get_data_hash_len(eheader->data_size, eheader->data_offset);
+    if (data_hash_len < 0) return KIRK_DATA_HASH_INVALID;
 
     SHAInit(&sha);
-    SHAUpdate(&sha, (const u8*)eheader + 0x60, 0x30 + chk_size + eheader->data_offset);
+    SHAUpdate(&sha, inbuff + 0x60, data_hash_len);
     SHAFinal(data_hash, &sha);
 
     if (!ecdsa_verify(data_hash, eheader->data_sig_r, eheader->data_sig_s))
     {
         return KIRK_DATA_HASH_INVALID;
     }
+    return KIRK_OPERATION_SUCCESS;
+}
 
+/* ROM do_body_cmac (0x15B0): verifies ONLY the 0x30-byte header CMAC (src + 0x60..0x8F) */
+static int kirk_verify_cmac_header(const u8* inbuff, AES_ctx* hdr_aes_ctx, header_keys* keys_out)
+{
+    const KIRK_CMD1_HEADER* header = (const KIRK_CMD1_HEADER*)inbuff;
+    header_keys local_keys;
+    header_keys* keys = keys_out ? keys_out : &local_keys;
+    AES_ctx cmac_ctx;
+    u8 cmac_header_hash[16];
+
+    AES_cbc_decrypt(hdr_aes_ctx, inbuff, (u8*)keys, 32);
+    AES_set_key(&cmac_ctx, keys->CMAC, 128);
+    AES_CMAC(&cmac_ctx, inbuff + 0x60, 0x30, cmac_header_hash);
+
+    if (memcmp(cmac_header_hash, header->CMAC_header_hash, 16) != 0)
+    {
+        return KIRK_HEADER_HASH_INVALID;
+    }
+    return KIRK_OPERATION_SUCCESS;
+}
+
+/* ROM check_cmac (0x1554): verifies both 0x30-byte header CMAC and align_16(0x30 + size + offset) data CMAC */
+static int kirk_verify_cmac_full(const u8* inbuff, AES_ctx* hdr_aes_ctx, header_keys* keys_out)
+{
+    const KIRK_CMD1_HEADER* header = (const KIRK_CMD1_HEADER*)inbuff;
+    header_keys local_keys;
+    header_keys* keys = keys_out ? keys_out : &local_keys;
+    AES_ctx cmac_ctx;
+    u8 cmac_data_hash[16];
+
+    int ret = kirk_verify_cmac_header(inbuff, hdr_aes_ctx, keys);
+    if (ret != KIRK_OPERATION_SUCCESS) return ret;
+
+    int data_hash_len = kirk_get_data_hash_len(header->data_size, header->data_offset);
+    if (data_hash_len < 0) return KIRK_DATA_HASH_INVALID;
+
+    AES_set_key(&cmac_ctx, keys->CMAC, 128);
+    AES_CMAC(&cmac_ctx, inbuff + 0x60, data_hash_len, cmac_data_hash);
+
+    if (memcmp(cmac_data_hash, header->CMAC_data_hash, 16) != 0)
+    {
+        return KIRK_DATA_HASH_INVALID;
+    }
     return KIRK_OPERATION_SUCCESS;
 }
 
@@ -795,29 +907,141 @@ int kirk_CMD1(u8* outbuff, const u8* inbuff)
     const KIRK_CMD1_HEADER* header = (const KIRK_CMD1_HEADER*)inbuff;
     header_keys keys;
     AES_ctx k1;
-    int chk_size;
 
     if (header->mode != KIRK_MODE_CMD1) return KIRK_INVALID_MODE;
     if (header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
+    if (kirk_get_aligned_body_size(header->data_size) < 0) return KIRK_INVALID_SIZE;
 
-    AES_cbc_decrypt(&aes_kirk1, inbuff, (u8*)&keys, 16 * 2);
-
-    if (header->ecdsa_hash == 1)
+    if ((header->ecdsa_hash & 1) != 0)
     {
-        int ret = kirk_verify_ecdsa_sig(inbuff, Px1, Py1);
+        int ret = kirk_verify_ecdsa_full(inbuff, Px1, Py1);
         if (ret != KIRK_OPERATION_SUCCESS) return ret;
+        AES_decrypt(&aes_kirk1, inbuff, keys.AES);
     }
     else
     {
-        int ret = kirk_CMD10(inbuff);
+        int ret = kirk_verify_cmac_full(inbuff, &aes_kirk1, &keys);
         if (ret != KIRK_OPERATION_SUCCESS) return ret;
     }
 
-    chk_size = (int)header->data_size;
-    if (chk_size % 16) chk_size += 16 - (chk_size % 16);
-
+    /* ROM cmd3_decrypt_cbc (0x1788): decrypts 16-byte blocks and writes exact data_size bytes */
     AES_set_key(&k1, keys.AES, 128);
-    AES_cbc_decrypt(&k1, inbuff + sizeof(KIRK_CMD1_HEADER) + header->data_offset, outbuff, chk_size);
+    kirk_aes_cbc_decrypt_exact(&k1, inbuff + sizeof(KIRK_CMD1_HEADER) + header->data_offset,
+                               outbuff, (int)header->data_size);
+
+    return KIRK_OPERATION_SUCCESS;
+}
+
+int kirk_CMD2(u8* outbuff, const u8* inbuff)
+{
+    /* ROM kirk2 (0x077C..0x0A44): verifies and decrypts a mode-2 block under keyslot 3 / (Px2, Py2),
+     * converts it to a per-console mode-3 block encrypted under PCK_0 with fresh PRNG keys,
+     * and signs with CMAC ((in_flags & 2) == 0) or Curve 1 ECDSA priv3 ((in_flags & 2) != 0).
+     */
+    if (!outbuff || !inbuff) return KIRK_INVALID_SIZE;
+    if (is_kirk_initialized == 0) return KIRK_NOT_INITIALIZED;
+
+    const KIRK_CMD1_HEADER* in_header = (const KIRK_CMD1_HEADER*)inbuff;
+    if (in_header->mode != KIRK_MODE_CMD2) return KIRK_INVALID_MODE;
+    if (!g_rng.seeded) return KIRK_NOT_INITIALIZED;
+    if (in_header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
+
+    u32 data_size = in_header->data_size;
+    u32 data_offset = in_header->data_offset;
+    int chk_size = kirk_get_aligned_body_size(data_size);
+    int data_hash_len = kirk_get_data_hash_len(data_size, data_offset);
+    if (chk_size < 0 || data_hash_len < 0) return KIRK_INVALID_SIZE;
+
+    u8 in_flags = in_header->ecdsa_hash;
+    AES_ctx slot3_ctx;
+    header_keys in_keys;
+
+    AES_set_key(&slot3_ctx, keyvault[3], 128);
+    if ((in_flags & 1) != 0)
+    {
+        int ret = kirk_verify_ecdsa_full(inbuff, Px2, Py2);
+        if (ret != KIRK_OPERATION_SUCCESS) return ret;
+        AES_decrypt(&slot3_ctx, inbuff, in_keys.AES);
+    }
+    else
+    {
+        int ret = kirk_verify_cmac_full(inbuff, &slot3_ctx, &in_keys);
+        if (ret != KIRK_OPERATION_SUCCESS) return ret;
+    }
+
+    /* Decrypt body (align_16(data_size) bytes at +0x90 + data_offset) before mutating header */
+    if (outbuff != inbuff)
+    {
+        memcpy(outbuff, inbuff, sizeof(KIRK_CMD1_HEADER) + data_offset);
+        int tail_pad_end = 0x60 + data_hash_len;
+        int body_end = (int)sizeof(KIRK_CMD1_HEADER) + (int)data_offset + chk_size;
+        if (tail_pad_end > body_end)
+        {
+            memcpy(outbuff + body_end, inbuff + body_end, (size_t)(tail_pad_end - body_end));
+        }
+    }
+
+    AES_ctx body_ctx;
+    AES_set_key(&body_ctx, in_keys.AES, 128);
+    AES_cbc_decrypt(&body_ctx, inbuff + sizeof(KIRK_CMD1_HEADER) + data_offset,
+                    outbuff + sizeof(KIRK_CMD1_HEADER) + data_offset, chk_size);
+
+    /* Update output header to mode 3 and copy bit 1 of input flags into bit 0 of output flags (0x081C..0x0860) */
+    KIRK_CMD1_HEADER* out_header = (KIRK_CMD1_HEADER*)outbuff;
+    out_header->mode = KIRK_MODE_CMD3;
+    if ((in_flags & 2) != 0)
+    {
+        out_header->ecdsa_hash |= 1u;
+    }
+    else
+    {
+        out_header->ecdsa_hash &= 0xFEu;
+    }
+
+    /* Step 1 (0x0874): new body AES key = PRNG_RESULT[4..19], ECB-encrypted under PCK_0 into dst[0x00..0x0F] */
+    u8 pck0[16];
+    u8 prng_step1[20];
+    u8 prng_step2[20];
+    u8 prng_cbc_step[20];
+    u8 new_body_key[16];
+    u8 new_cmac_key[16];
+    AES_ctx pck0_ctx;
+
+    generate_key_from_mesh(pck0, 0);
+    AES_set_key(&pck0_ctx, pck0, 128);
+
+    kirk_prng_step(&g_rng, prng_step1);
+    memcpy(new_body_key, prng_step1 + 4, 16);
+    AES_encrypt(&pck0_ctx, new_body_key, outbuff);
+
+    if ((in_flags & 2) == 0)
+    {
+        /* CMAC output Step 2 (0x08A8): new CMAC key = PRNG_RESULT[4..19], CBC-chained from dst[0..15] under PCK_0 */
+        u8 cbc_in[16];
+        kirk_prng_step(&g_rng, prng_step2);
+        memcpy(new_cmac_key, prng_step2 + 4, 16);
+        for (int i = 0; i < 16; i++) cbc_in[i] = new_cmac_key[i] ^ outbuff[i];
+        AES_encrypt(&pck0_ctx, cbc_in, outbuff + 0x10);
+    }
+
+    /* Re-encrypt aligned body via do_aes_0_IV (0x08F8 -> 0x01E4): consumes 1 PRNG step */
+    kirk_prng_step(&g_rng, prng_cbc_step);
+    AES_set_key(&body_ctx, new_body_key, 128);
+    kirk_aes_cbc_encrypt_prng(&body_ctx, outbuff + sizeof(KIRK_CMD1_HEADER) + data_offset,
+                              outbuff + sizeof(KIRK_CMD1_HEADER) + data_offset, chk_size, prng_cbc_step);
+
+    /* Sign output header and body (0x0908..0x09FC) */
+    if ((in_flags & 2) != 0)
+    {
+        kirk_sign_ecdsa_header(outbuff, priv3, data_hash_len);
+    }
+    else
+    {
+        AES_ctx cmac_ctx;
+        AES_set_key(&cmac_ctx, new_cmac_key, 128);
+        AES_CMAC(&cmac_ctx, outbuff + 0x60, 0x30, out_header->CMAC_header_hash);
+        AES_CMAC(&cmac_ctx, outbuff + 0x60, data_hash_len, out_header->CMAC_data_hash);
+    }
 
     return KIRK_OPERATION_SUCCESS;
 }
@@ -831,31 +1055,30 @@ int kirk_CMD3(u8* outbuff, const u8* inbuff)
     header_keys keys;
     AES_ctx k1;
     u8 genkey[0x10];
-    int chk_size;
 
     if (header->mode != KIRK_MODE_CMD3) return KIRK_INVALID_MODE;
     if (header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
+    if (kirk_get_aligned_body_size(header->data_size) < 0) return KIRK_INVALID_SIZE;
 
     generate_key_from_mesh(genkey, 0);
     AES_set_key(&k1, genkey, 128);
-    AES_cbc_decrypt(&k1, inbuff, (u8*)&keys, 16 * 2);
 
-    if (header->ecdsa_hash == 1)
+    if ((header->ecdsa_hash & 1) != 0)
     {
-        int ret = kirk_verify_ecdsa_sig(inbuff, Px3, Py3);
+        int ret = kirk_verify_ecdsa_full(inbuff, Px3, Py3);
         if (ret != KIRK_OPERATION_SUCCESS) return ret;
+        AES_decrypt(&k1, inbuff, keys.AES);
     }
     else
     {
-        int ret = kirk_CMD10(inbuff);
+        int ret = kirk_verify_cmac_full(inbuff, &k1, &keys);
         if (ret != KIRK_OPERATION_SUCCESS) return ret;
     }
 
-    chk_size = (int)header->data_size;
-    if (chk_size % 16) chk_size += 16 - (chk_size % 16);
-
+    /* ROM cmd3_decrypt_cbc (0x1788): decrypts 16-byte blocks and writes exact data_size bytes */
     AES_set_key(&k1, keys.AES, 128);
-    AES_cbc_decrypt(&k1, inbuff + sizeof(KIRK_CMD1_HEADER) + header->data_offset, outbuff, chk_size);
+    kirk_aes_cbc_decrypt_exact(&k1, inbuff + sizeof(KIRK_CMD1_HEADER) + header->data_offset,
+                               outbuff, (int)header->data_size);
 
     return KIRK_OPERATION_SUCCESS;
 }
@@ -863,19 +1086,26 @@ int kirk_CMD3(u8* outbuff, const u8* inbuff)
 int kirk_CMD4(u8* outbuff, const u8* inbuff)
 {
     if (!outbuff || !inbuff) return KIRK_INVALID_SIZE;
-    if (is_kirk_initialized == 0 || !g_rng.seeded) return KIRK_NOT_INITIALIZED;
+    if (is_kirk_initialized == 0) return KIRK_NOT_INITIALIZED;
 
     const KIRK_AES128CBC_HEADER *header = (const KIRK_AES128CBC_HEADER*)inbuff;
     const u8* key;
     u8 prng_result[20];
     AES_ctx aesKey;
 
-    if (header->mode != KIRK_MODE_ENCRYPT_CBC) return KIRK_INVALID_MODE;
+    /* ROM kirk4 (0x0B84..0x0BC0) & dma_read_kirk_header_and_fixup (0x18FC) */
+    u32 raw_seed = (u32)header->keyseed;
+    if (header->mode != KIRK_MODE_ENCRYPT_CBC || (raw_seed & 0x0300u) != 0) return KIRK_INVALID_MODE;
+    if (!g_rng.seeded) return KIRK_NOT_INITIALIZED;
     if (header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
     if (header->data_size < 0) return KIRK_INVALID_SIZE;
 
-    key = kirk_4_7_get_key(header->keyseed);
-    if (!key) return KIRK_INVALID_SIZE;
+    int slot = (int)(raw_seed & 0xFFu);
+    int max_slot = g_kirk4_strict_mode ? 0x40 : 0x80;
+    if (slot >= max_slot) return KIRK_INVALID_SEED_CODE;
+
+    key = kirk_4_7_get_key(slot);
+    if (!key) return KIRK_INVALID_SEED_CODE;
 
     int data_size = header->data_size;
     if (outbuff != inbuff)
@@ -896,15 +1126,16 @@ int kirk_CMD4(u8* outbuff, const u8* inbuff)
 int kirk_CMD5(u8* outbuff, const u8* inbuff)
 {
     if (!outbuff || !inbuff) return KIRK_INVALID_SIZE;
-    if (is_kirk_initialized == 0 || !g_rng.seeded) return KIRK_NOT_INITIALIZED;
+    if (is_kirk_initialized == 0) return KIRK_NOT_INITIALIZED;
 
     const KIRK_AES128CBC_HEADER *header = (const KIRK_AES128CBC_HEADER*)inbuff;
     u8 key[0x10];
     u8 prng_result[20];
     AES_ctx aesKey;
 
-    if (header->mode != KIRK_MODE_ENCRYPT_CBC) return KIRK_INVALID_MODE;
-    if (header->keyseed != 0x100) return KIRK_INVALID_MODE;
+    u32 raw_seed = (u32)header->keyseed;
+    if (header->mode != KIRK_MODE_ENCRYPT_CBC || (raw_seed & 0x0300u) != 0x0100u) return KIRK_INVALID_MODE;
+    if (!g_rng.seeded) return KIRK_NOT_INITIALIZED;
     if (header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
     if (header->data_size < 0) return KIRK_INVALID_SIZE;
 
@@ -928,7 +1159,7 @@ int kirk_CMD5(u8* outbuff, const u8* inbuff)
 int kirk_CMD6(u8* outbuff, const u8* inbuff)
 {
     if (!outbuff || !inbuff) return KIRK_INVALID_SIZE;
-    if (is_kirk_initialized == 0 || !g_rng.seeded) return KIRK_NOT_INITIALIZED;
+    if (is_kirk_initialized == 0) return KIRK_NOT_INITIALIZED;
 
     const KIRK_AES128CBC_USER_HEADER *header = (const KIRK_AES128CBC_USER_HEADER*)inbuff;
     u8 key[0x10];
@@ -938,8 +1169,9 @@ int kirk_CMD6(u8* outbuff, const u8* inbuff)
     u8 prng_step2[20];
     AES_ctx aesKey;
 
-    if (header->mode != KIRK_MODE_ENCRYPT_CBC) return KIRK_INVALID_MODE;
-    if (header->keyseed != 0x200) return KIRK_INVALID_MODE;
+    u32 raw_seed = (u32)header->keyseed;
+    if (header->mode != KIRK_MODE_ENCRYPT_CBC || (raw_seed & 0x0300u) != 0x0200u) return KIRK_INVALID_MODE;
+    if (!g_rng.seeded) return KIRK_NOT_INITIALIZED;
     if (header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
     if (header->data_size < 0) return KIRK_INVALID_SIZE;
 
@@ -980,11 +1212,13 @@ int kirk_CMD7(u8* outbuff, const u8* inbuff)
     const u8* key;
     AES_ctx aesKey;
 
-    if (header->mode != KIRK_MODE_DECRYPT_CBC) return KIRK_INVALID_MODE;
+    u32 raw_seed = (u32)header->keyseed;
+    if (header->mode != KIRK_MODE_DECRYPT_CBC || (raw_seed & 0x0300u) != 0) return KIRK_INVALID_MODE;
     if (header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
     if (header->data_size < 0) return KIRK_INVALID_SIZE;
 
-    key = kirk_4_7_get_key(header->keyseed);
+    int slot = (int)(raw_seed & 0xFFu);
+    key = kirk_4_7_get_key(slot);
     if (!key) return KIRK_INVALID_SIZE;
 
     AES_set_key(&aesKey, key, 128);
@@ -1002,8 +1236,8 @@ int kirk_CMD8(u8* outbuff, const u8* inbuff)
     u8 key[0x10];
     AES_ctx aesKey;
 
-    if (header->mode != KIRK_MODE_DECRYPT_CBC) return KIRK_INVALID_MODE;
-    if (header->keyseed != 0x100) return KIRK_INVALID_MODE;
+    u32 raw_seed = (u32)header->keyseed;
+    if (header->mode != KIRK_MODE_DECRYPT_CBC || (raw_seed & 0x0300u) != 0x0100u) return KIRK_INVALID_MODE;
     if (header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
     if (header->data_size < 0) return KIRK_INVALID_SIZE;
 
@@ -1025,8 +1259,8 @@ int kirk_CMD9(u8* outbuff, const u8* inbuff)
     u8 userkey[0x10];
     AES_ctx aesKey;
 
-    if (header->mode != KIRK_MODE_DECRYPT_CBC) return KIRK_INVALID_MODE;
-    if (header->keyseed != 0x200) return KIRK_INVALID_MODE;
+    u32 raw_seed = (u32)header->keyseed;
+    if (header->mode != KIRK_MODE_DECRYPT_CBC || (raw_seed & 0x0300u) != 0x0200u) return KIRK_INVALID_MODE;
     if (header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
     if (header->data_size < 0) return KIRK_INVALID_SIZE;
 
@@ -1047,67 +1281,47 @@ int kirk_CMD9(u8* outbuff, const u8* inbuff)
 
 int kirk_CMD10(const u8* inbuff)
 {
+    /* ROM kirkA (0x1A70..0x1B48): header-only signature verification (0x30 bytes at src + 0x60..0x8F) */
     if (!inbuff) return KIRK_INVALID_SIZE;
     if (is_kirk_initialized == 0) return KIRK_NOT_INITIALIZED;
 
     const KIRK_CMD1_HEADER* header = (const KIRK_CMD1_HEADER*)inbuff;
-    header_keys keys;
-    u8 cmac_header_hash[16];
-    u8 cmac_data_hash[16];
-    AES_ctx cmac_key;
-    AES_ctx gen0;
-    int chk_size;
-
-    if (!(header->mode == KIRK_MODE_CMD1 || header->mode == KIRK_MODE_CMD2 || header->mode == KIRK_MODE_CMD3))
-        return KIRK_INVALID_MODE;
-    if (header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
+    AES_ctx hdr_ctx;
+    const u8* px = NULL;
+    const u8* py = NULL;
 
     if (header->mode == KIRK_MODE_CMD1)
     {
-        if (header->ecdsa_hash == 1)
-        {
-            return kirk_verify_ecdsa_sig(inbuff, Px1, Py1);
-        }
-
-        AES_cbc_decrypt(&aes_kirk1, inbuff, (u8*)&keys, 32);
-        AES_set_key(&cmac_key, keys.CMAC, 128);
-        AES_CMAC(&cmac_key, inbuff + 0x60, 0x30, cmac_header_hash);
-
-        chk_size = (int)header->data_size;
-        if (chk_size % 16) chk_size += 16 - (chk_size % 16);
-        AES_CMAC(&cmac_key, inbuff + 0x60, 0x30 + chk_size + header->data_offset, cmac_data_hash);
-
-        if (memcmp(cmac_header_hash, header->CMAC_header_hash, 16) != 0) return KIRK_HEADER_HASH_INVALID;
-        if (memcmp(cmac_data_hash, header->CMAC_data_hash, 16) != 0) return KIRK_DATA_HASH_INVALID;
-
-        return KIRK_OPERATION_SUCCESS;
+        hdr_ctx = aes_kirk1;
+        px = Px1;
+        py = Py1;
     }
-
-    if (header->mode == KIRK_MODE_CMD3)
+    else if (header->mode == KIRK_MODE_CMD2)
     {
-        if (header->ecdsa_hash == 1)
-        {
-            return kirk_verify_ecdsa_sig(inbuff, Px3, Py3);
-        }
-
+        AES_set_key(&hdr_ctx, keyvault[3], 128);
+        px = Px2;
+        py = Py2;
+    }
+    else if (header->mode == KIRK_MODE_CMD3)
+    {
         u8 genkey[0x10];
         generate_key_from_mesh(genkey, 0);
-        AES_set_key(&gen0, genkey, 128);
-        AES_cbc_decrypt(&gen0, inbuff, (u8*)&keys, 32);
-        AES_set_key(&cmac_key, keys.CMAC, 128);
-        AES_CMAC(&cmac_key, inbuff + 0x60, 0x30, cmac_header_hash);
-
-        chk_size = (int)header->data_size;
-        if (chk_size % 16) chk_size += 16 - (chk_size % 16);
-        AES_CMAC(&cmac_key, inbuff + 0x60, 0x30 + chk_size + header->data_offset, cmac_data_hash);
-
-        if (memcmp(cmac_header_hash, header->CMAC_header_hash, 16) != 0) return KIRK_HEADER_HASH_INVALID;
-        if (memcmp(cmac_data_hash, header->CMAC_data_hash, 16) != 0) return KIRK_DATA_HASH_INVALID;
-
-        return KIRK_OPERATION_SUCCESS;
+        AES_set_key(&hdr_ctx, genkey, 128);
+        px = Px3;
+        py = Py3;
+    }
+    else
+    {
+        return KIRK_INVALID_MODE;
     }
 
-    return KIRK_SIG_CHECK_INVALID;
+    if (header->data_size == 0) return KIRK_DATA_SIZE_ZERO;
+
+    if ((header->ecdsa_hash & 1) != 0)
+    {
+        return kirk_verify_ecdsa_header(inbuff, px, py);
+    }
+    return kirk_verify_cmac_header(inbuff, &hdr_ctx, NULL);
 }
 
 int kirk_CMD11(u8* outbuff, const u8* inbuff)
@@ -1322,8 +1536,11 @@ int kirk_CMD16(u8* outbuff, const u8* inbuff)
     return KIRK_OPERATION_SUCCESS;
 }
 
-int kirk_CMD17(const u8* inbuff) {
+int kirk_CMD17(const u8* inbuff)
+{
     if (!inbuff) return KIRK_INVALID_SIZE;
+    if (is_kirk_initialized == 0) return KIRK_NOT_INITIALIZED;
+
     const KIRK_CMD17_BUFFER *sig = (const KIRK_CMD17_BUFFER *)inbuff;
     ecdsa_set_curve(ec_p, ec_a, ec_b2, ec_N2, Gx2, Gy2);
     ecdsa_set_pub(sig->public_key.x);
@@ -1439,6 +1656,7 @@ int sceUtilsBufferCopyWithRange(u8* outbuff, int outsize, const u8* inbuff, int 
     {
         case KIRK_CMD_0_DEVKIT_DECRYPT:     return kirk_CMD0(outbuff, inbuff);
         case KIRK_CMD_1_DECRYPT_VERIFY:     return kirk_CMD1(outbuff, inbuff);
+        case KIRK_CMD_2:                    return kirk_CMD2(outbuff, inbuff);
         case KIRK_CMD_3_DECRYPT_VERIFY:     return kirk_CMD3(outbuff, inbuff);
         case KIRK_CMD_ENCRYPT_IV_0:         return kirk_CMD4(outbuff, inbuff);
         case KIRK_CMD_DECRYPT_IV_0:         return kirk_CMD7(outbuff, inbuff);
@@ -1457,6 +1675,6 @@ int sceUtilsBufferCopyWithRange(u8* outbuff, int outsize, const u8* inbuff, int 
         case KIRK_CMD_CERT_VERIFY:          return kirk_CMD18(inbuff);
         case KIRK_CMD_1_ENCRYPT:            return kirk_CMD1ENC(outbuff, inbuff, insize, 1);
         case KIRK_CMD_3_ENCRYPT:            return kirk_CMD3ENC(outbuff, inbuff, insize, 1);
-        default:                            return -1;
+        default:                            return KIRK_INVALID_OPERATION;
     }
 }
